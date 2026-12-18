@@ -292,7 +292,7 @@ test.describe('Crop editor & encoder E2E with real fixtures', () => {
     expect(Math.abs(p3Export.sample.center[1] - 203)).toBeLessThanOrEqual(15);
     expect(Math.abs(p3Export.sample.center[2] - 56)).toBeLessThanOrEqual(15);
 
-    await page.getByRole('button', { name: 'Choose another photo' }).click();
+    await page.getByRole('button', { name: 'Start over' }).click();
     await page
       .locator('input[type="file"]')
       .setInputFiles(path.join(FIXTURES_DIR, 'hdr-10bit.heic'));
@@ -305,7 +305,7 @@ test.describe('Crop editor & encoder E2E with real fixtures', () => {
     assertUprightQuadrants(hdrExport.sample);
   });
 
-  test('supports keyboard crop pan/zoom, quality slider, and returning to empty state', async ({
+  test('supports keyboard crop pan/zoom, quality slider, native zoom lock on small sources, and returning to empty state', async ({
     page,
   }) => {
     await page.goto('/');
@@ -316,6 +316,13 @@ test.describe('Crop editor & encoder E2E with real fixtures', () => {
     await expect(page.locator('a.crop-editor__download')).toBeVisible({
       timeout: 30_000,
     });
+
+    // multi-image.heic primary is 80x160 (< frame CSS width), so Zoom is locked at 1x
+    const zoomSlider = page.getByRole('slider', { name: 'Zoom' });
+    await expect(zoomSlider).toBeDisabled();
+    await expect(
+      page.getByText('Zoom disabled — photo is already at native resolution.'),
+    ).toBeVisible();
 
     const resetBtn = page.getByRole('button', { name: 'Reset' });
     await expect(resetBtn).toBeDisabled();
@@ -331,7 +338,17 @@ test.describe('Crop editor & encoder E2E with real fixtures', () => {
     await resetBtn.click();
     await expect(resetBtn).toBeDisabled();
 
-    // Re-focus frame after clicking Reset, zoom in with '=', then pan horizontally
+    // Load a high-resolution photo to exercise keyboard zoom + pan + quality slider
+    await page.getByRole('button', { name: 'Start over' }).click();
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles(path.join(FIXTURES_DIR, 'large-40mp-rotated.jpg'));
+
+    await expect(page.locator('a.crop-editor__download')).toBeVisible({
+      timeout: 45_000,
+    });
+    await expect(zoomSlider).toBeEnabled();
+
     await frame.focus();
     await page.keyboard.press('=');
     await expect(resetBtn).toBeEnabled();
@@ -340,19 +357,40 @@ test.describe('Crop editor & encoder E2E with real fixtures', () => {
 
     await resetBtn.click();
     await expect(resetBtn).toBeDisabled();
+    await expect(page.locator('a.crop-editor__download')).toBeVisible({
+      timeout: 20_000,
+    });
 
     const qualitySlider = page.getByRole('slider', {
       name: 'Smaller to Sharper',
     });
-    await qualitySlider.fill('0.6');
-    await expect(page.locator('[data-testid="after-size"]')).not.toHaveText(
-      'Calculating…',
-      { timeout: 10_000 },
-    );
+    await qualitySlider.fill('0.5');
+    await expect(page.locator('a.crop-editor__download')).toBeVisible({
+      timeout: 20_000,
+    });
 
-    await page.getByRole('button', { name: 'Choose another photo' }).click();
+    await page.getByRole('button', { name: 'Start over' }).click();
     await expect(
       page.getByRole('heading', { name: 'Crop to 4×6. Keep it under 2 MB.' }),
     ).toBeVisible();
+  });
+
+  test('steps dimensions down on incompressible noise fixture to stay under 2 MB at exact 2:3', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles(path.join(FIXTURES_DIR, 'noise-incompressible.jpg'));
+
+    await expect(page.locator('a.crop-editor__download')).toBeVisible({
+      timeout: 45_000,
+    });
+    await expect(page.getByText(/Dimensions stepped down to/i)).toBeVisible();
+
+    const { bytes, sample } = await downloadAndSampleExport(page, 0.1);
+    expect(bytes).toBeLessThan(2_000_000);
+    expect(sample.width).toBeLessThan(3000);
+    expect(sample.width * 3).toBe(sample.height * 2);
   });
 });

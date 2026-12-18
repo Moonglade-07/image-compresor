@@ -3,7 +3,7 @@ import type { ImageDimensions } from './decodeTypes';
 export const TARGET_ASPECT = 2 / 3;
 export const LOW_RES_REFERENCE_WIDTH = 1200;
 export const LOW_RES_REFERENCE_HEIGHT = 1800;
-export const MAX_CROP_ZOOM = 8;
+export const DEFAULT_FRAME_WIDTH_PX = 360;
 
 export interface CropState {
   zoom: number;
@@ -48,6 +48,19 @@ export function getBaseCoverCropSize(
   };
 }
 
+/**
+ * Computes the maximum zoom allowed without upscaling source pixels beyond 1:1
+ * against the displayed crop frame width.
+ */
+export function getMaxCropZoom(
+  srcW: number,
+  srcH: number,
+  frameWidthPx: number = DEFAULT_FRAME_WIDTH_PX,
+): number {
+  const base = getBaseCoverCropSize(srcW, srcH);
+  return Math.max(1, base.width / Math.max(1, frameWidthPx));
+}
+
 export function createDefaultCropState(srcW: number, srcH: number): CropState {
   return {
     zoom: 1,
@@ -63,8 +76,10 @@ export function clampCropState(
   state: CropState,
   srcW: number,
   srcH: number,
+  maxZoom: number = getMaxCropZoom(srcW, srcH),
 ): CropState {
-  const zoom = clamp(state.zoom, 1, MAX_CROP_ZOOM);
+  const effectiveMaxZoom = Math.max(1, maxZoom);
+  const zoom = clamp(state.zoom, 1, effectiveMaxZoom);
   const base = getBaseCoverCropSize(srcW, srcH);
   const cropW = base.width / zoom;
   const cropH = base.height / zoom;
@@ -83,8 +98,9 @@ export function getCropRect(
   state: CropState,
   srcW: number,
   srcH: number,
+  maxZoom: number = getMaxCropZoom(srcW, srcH),
 ): CropRect {
-  const clamped = clampCropState(state, srcW, srcH);
+  const clamped = clampCropState(state, srcW, srcH, maxZoom);
   const base = getBaseCoverCropSize(srcW, srcH);
   const width = base.width / clamped.zoom;
   const height = base.height / clamped.zoom;
@@ -127,11 +143,12 @@ export function panCropByFrameDelta(
   frameHeightPx: number,
   srcW: number,
   srcH: number,
+  maxZoom: number = getMaxCropZoom(srcW, srcH, frameWidthPx || DEFAULT_FRAME_WIDTH_PX),
 ): CropState {
   if (frameWidthPx <= 0 || frameHeightPx <= 0) {
-    return clampCropState(state, srcW, srcH);
+    return clampCropState(state, srcW, srcH, maxZoom);
   }
-  const rect = getCropRect(state, srcW, srcH);
+  const rect = getCropRect(state, srcW, srcH, maxZoom);
   const dx = -(deltaFramePxX * (rect.width / frameWidthPx));
   const dy = -(deltaFramePxY * (rect.height / frameHeightPx));
 
@@ -143,6 +160,7 @@ export function panCropByFrameDelta(
     },
     srcW,
     srcH,
+    maxZoom,
   );
 }
 
@@ -152,8 +170,9 @@ export function panCropByFraction(
   fractionY: number,
   srcW: number,
   srcH: number,
+  maxZoom: number = getMaxCropZoom(srcW, srcH),
 ): CropState {
-  const rect = getCropRect(state, srcW, srcH);
+  const rect = getCropRect(state, srcW, srcH, maxZoom);
   return clampCropState(
     {
       zoom: state.zoom,
@@ -162,6 +181,7 @@ export function panCropByFraction(
     },
     srcW,
     srcH,
+    maxZoom,
   );
 }
 
@@ -176,9 +196,11 @@ export function zoomCropAroundPoint(
   normY: number,
   srcW: number,
   srcH: number,
+  maxZoom: number = getMaxCropZoom(srcW, srcH),
 ): CropState {
-  const clampedZoom = clamp(nextZoom, 1, MAX_CROP_ZOOM);
-  const curRect = getCropRect(state, srcW, srcH);
+  const effectiveMaxZoom = Math.max(1, maxZoom);
+  const clampedZoom = clamp(nextZoom, 1, effectiveMaxZoom);
+  const curRect = getCropRect(state, srcW, srcH, effectiveMaxZoom);
   const nx = clamp(normX, 0, 1);
   const ny = clamp(normY, 0, 1);
 
@@ -200,6 +222,7 @@ export function zoomCropAroundPoint(
     },
     srcW,
     srcH,
+    effectiveMaxZoom,
   );
 }
 

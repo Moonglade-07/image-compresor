@@ -18,11 +18,18 @@ export class EncodeCancelledError extends Error {
   }
 }
 
+export interface FitTargetDimensions {
+  width: number;
+  height: number;
+}
+
 export interface EncodeParams {
   crop: CropRect;
   format: EncodableFormat;
   mode: 'auto' | 'manual';
   quality: number;
+  fitDimensions?: FitTargetDimensions;
+  maxAllowedQuality?: number;
 }
 
 export interface EncodeOutput {
@@ -32,8 +39,62 @@ export interface EncodeOutput {
   height: number;
   quality: number;
   twoMbQuality: number;
+  maxAllowedQuality: number;
   fitsAtMaxQuality: boolean;
   wasResizedToFit: boolean;
+}
+
+export interface Canvas2DContextLike {
+  fillStyle: string | CanvasGradient | CanvasPattern;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  clearRect(x: number, y: number, w: number, h: number): void;
+  imageSmoothingEnabled: boolean;
+  imageSmoothingQuality: ImageSmoothingQuality;
+  drawImage(
+    image: CanvasImageSource,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ): void;
+}
+
+/**
+ * Renders the 2:3 crop region onto a 2D canvas context, filling white behind
+ * transparent pixels when encoding to JPEG.
+ */
+export function drawCropToCanvasContext(
+  ctx: Canvas2DContextLike,
+  bitmap: ImageBitmap,
+  width: number,
+  height: number,
+  crop: CropRect,
+  format: EncodableFormat,
+): void {
+  if (format === 'image/jpeg') {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    ctx.clearRect(0, 0, width, height);
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(
+    bitmap,
+    crop.x,
+    crop.y,
+    crop.width,
+    crop.height,
+    0,
+    0,
+    width,
+    height,
+  );
 }
 
 export interface CanvasSurface {
@@ -52,6 +113,34 @@ function assertNotCancelled(isCancelled: () => boolean): void {
   if (isCancelled()) {
     throw new EncodeCancelledError();
   }
+}
+
+function clampQuality(value: number, min: number, max: number): number {
+  if (min > max) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, value));
+}
+
+function floorQualityStep(quality: number): number {
+  // Floor to 0.01 slider step so quantized quality never rounds UP past 2 MB
+  return Math.floor(quality * 100 + 1e-9) / 100;
+}
+
+function isValidFitDimensions(
+  dims: FitTargetDimensions | undefined,
+  nativeDims: { width: number; height: number },
+): dims is FitTargetDimensions {
+  return (
+    dims !== undefined &&
+    Number.isInteger(dims.width) &&
+    Number.isInteger(dims.height) &&
+    dims.width >= 2 &&
+    dims.height >= 3 &&
+    dims.width <= nativeDims.width &&
+    dims.height <= nativeDims.height &&
+    dims.width * 3 === dims.height * 2
+  );
 }
 
 async function binarySearchUnderLimit(
@@ -83,87 +172,19 @@ async function binarySearchUnderLimit(
 
   return {
     blob: bestBlob,
-    quality: Math.round(bestQuality * 100) / 100,
+    quality: floorQualityStep(bestQuality),
   };
 }
 
-/**
- * Finds the highest quality (and if needed, stepped-down 2:3 integer dimensions)
- * that fit under 2,000,000 bytes, or encodes at a specific manual slider quality.
- */
-export async function runEncodeSearch(
-  params: EncodeParams,
+async function runAutoFitSearch(
+  crop: CropRect,
+  format: EncodableFormat,
   createSurface: CreateSurfaceFn,
   isCancelled: () => boolean,
+  maxAllowedK?: number,
 ): Promise<EncodeOutput> {
-  assertNotCancelled(isCancelled);
-
-  const nativeDims = getNativeOutputDimensions(params.crop);
+  const nativeDims = getNativeOutputDimensions(crop);
   const kNative = Math.max(1, Math.floor(nativeDims.width / 2));
-
-  if (params.mode === 'manual') {
-    const surface = createSurface(
-      nativeDims.width,
-      nativeDims.height,
-      params.crop,
-      params.format,
-    );
-    try {
-      const clampedQ = Math.min(
-        QUALITY_MAX,
-        Math.max(QUALITY_SLIDER_MIN, params.quality),
-      );
-      const blob = await surface.encode(clampedQ);
-      assertNotCancelled(isCancelled);
-
-      // Estimate 2 MB threshold marker on this crop at native resolution
-      let twoMbQuality = QUALITY_MAX;
-      if (blob.size >= TARGET_MAX_BYTES) {
-        const floorBlob = await surface.encode(QUALITY_FLOOR);
-        assertNotCancelled(isCancelled);
-        if (floorBlob.size >= TARGET_MAX_BYTES) {
-          twoMbQuality = QUALITY_FLOOR;
-        } else {
-          const found = await binarySearchUnderLimit(
-            surface,
-            QUALITY_FLOOR,
-            floorBlob,
-            clampedQ,
-            isCancelled,
-          );
-          twoMbQuality = found.quality;
-        }
-      } else {
-        const maxBlob =
-          clampedQ >= QUALITY_MAX ? blob : await surface.encode(QUALITY_MAX);
-        assertNotCancelled(isCancelled);
-        if (maxBlob.size >= TARGET_MAX_BYTES) {
-          const found = await binarySearchUnderLimit(
-            surface,
-            clampedQ,
-            blob,
-            QUALITY_MAX,
-            isCancelled,
-          );
-          twoMbQuality = found.quality;
-        }
-      }
-
-      return {
-        blob,
-        format: params.format,
-        width: nativeDims.width,
-        height: nativeDims.height,
-        quality: clampedQ,
-        twoMbQuality,
-        fitsAtMaxQuality: clampedQ >= QUALITY_MAX && blob.size < TARGET_MAX_BYTES,
-        wasResizedToFit: false,
-      };
-    } finally {
-      surface.dispose();
-    }
-  }
-
   let prevK = -1;
 
   for (let stepIndex = 0; stepIndex < DIMENSION_SCALE_STEPS.length; stepIndex += 1) {
@@ -173,13 +194,16 @@ export async function runEncodeSearch(
     if (k === prevK) {
       continue;
     }
+    if (maxAllowedK !== undefined && k > maxAllowedK) {
+      continue;
+    }
     prevK = k;
 
     const outW = 2 * k;
     const outH = 3 * k;
-    const wasResizedToFit = stepIndex > 0;
+    const wasResizedToFit = outW < nativeDims.width;
 
-    const surface = createSurface(outW, outH, params.crop, params.format);
+    const surface = createSurface(outW, outH, crop, format);
     try {
       const maxBlob = await surface.encode(QUALITY_MAX);
       assertNotCancelled(isCancelled);
@@ -187,11 +211,12 @@ export async function runEncodeSearch(
       if (maxBlob.size < TARGET_MAX_BYTES) {
         return {
           blob: maxBlob,
-          format: params.format,
+          format,
           width: outW,
           height: outH,
           quality: QUALITY_MAX,
           twoMbQuality: QUALITY_MAX,
+          maxAllowedQuality: QUALITY_MAX,
           fitsAtMaxQuality: !wasResizedToFit,
           wasResizedToFit,
         };
@@ -206,14 +231,36 @@ export async function runEncodeSearch(
       }
 
       if (floorBlob.size >= TARGET_MAX_BYTES) {
-        // Even minimum 2x3 exceeded 2 MB (unreachable in practice)
+        const minBlob = await surface.encode(QUALITY_SLIDER_MIN);
+        assertNotCancelled(isCancelled);
+        if (minBlob.size < TARGET_MAX_BYTES) {
+          const best = await binarySearchUnderLimit(
+            surface,
+            QUALITY_SLIDER_MIN,
+            minBlob,
+            QUALITY_FLOOR,
+            isCancelled,
+          );
+          return {
+            blob: best.blob,
+            format,
+            width: outW,
+            height: outH,
+            quality: best.quality,
+            twoMbQuality: best.quality,
+            maxAllowedQuality: best.quality,
+            fitsAtMaxQuality: false,
+            wasResizedToFit,
+          };
+        }
         return {
-          blob: floorBlob,
-          format: params.format,
+          blob: minBlob,
+          format,
           width: outW,
           height: outH,
-          quality: QUALITY_FLOOR,
-          twoMbQuality: QUALITY_FLOOR,
+          quality: QUALITY_SLIDER_MIN,
+          twoMbQuality: QUALITY_SLIDER_MIN,
+          maxAllowedQuality: QUALITY_SLIDER_MIN,
           fitsAtMaxQuality: false,
           wasResizedToFit,
         };
@@ -229,11 +276,12 @@ export async function runEncodeSearch(
 
       return {
         blob: best.blob,
-        format: params.format,
+        format,
         width: outW,
         height: outH,
         quality: best.quality,
         twoMbQuality: best.quality,
+        maxAllowedQuality: best.quality,
         fitsAtMaxQuality: false,
         wasResizedToFit,
       };
@@ -243,4 +291,151 @@ export async function runEncodeSearch(
   }
 
   throw new Error('Could not fit photo under 2 MB.');
+}
+
+async function encodeManualAtDimensions(
+  crop: CropRect,
+  format: EncodableFormat,
+  fitDims: FitTargetDimensions,
+  nativeDims: { width: number; height: number },
+  targetQuality: number,
+  capQuality: number,
+  createSurface: CreateSurfaceFn,
+  isCancelled: () => boolean,
+): Promise<EncodeOutput> {
+  const outW = fitDims.width;
+  const outH = fitDims.height;
+  const wasResizedToFit = outW < nativeDims.width;
+
+  const surface = createSurface(outW, outH, crop, format);
+  let needDimensionStepDown = false;
+
+  try {
+    const blob = await surface.encode(targetQuality);
+    assertNotCancelled(isCancelled);
+
+    if (blob.size < TARGET_MAX_BYTES) {
+      return {
+        blob,
+        format,
+        width: outW,
+        height: outH,
+        quality: targetQuality,
+        twoMbQuality: capQuality,
+        maxAllowedQuality: capQuality,
+        fitsAtMaxQuality: !wasResizedToFit && targetQuality >= QUALITY_MAX,
+        wasResizedToFit,
+      };
+    }
+
+    // Hard safety invariant: manual quality never returns >= 2,000,000 bytes
+    if (targetQuality > QUALITY_SLIDER_MIN) {
+      const minBlob = await surface.encode(QUALITY_SLIDER_MIN);
+      assertNotCancelled(isCancelled);
+
+      if (minBlob.size < TARGET_MAX_BYTES) {
+        const best = await binarySearchUnderLimit(
+          surface,
+          QUALITY_SLIDER_MIN,
+          minBlob,
+          targetQuality,
+          isCancelled,
+        );
+        const safeCap = Math.min(capQuality, best.quality);
+        return {
+          blob: best.blob,
+          format,
+          width: outW,
+          height: outH,
+          quality: best.quality,
+          twoMbQuality: safeCap,
+          maxAllowedQuality: safeCap,
+          fitsAtMaxQuality: false,
+          wasResizedToFit,
+        };
+      }
+    }
+
+    needDimensionStepDown = true;
+  } finally {
+    surface.dispose();
+  }
+
+  if (needDimensionStepDown) {
+    const fallbackMaxK = Math.max(1, Math.floor(outW / 2) - 1);
+    return runAutoFitSearch(
+      crop,
+      format,
+      createSurface,
+      isCancelled,
+      fallbackMaxK,
+    );
+  }
+
+  throw new Error('Could not fit photo under 2 MB.');
+}
+
+/**
+ * Finds the highest quality (and if needed, stepped-down 2:3 integer dimensions)
+ * that fit under 2,000,000 bytes, or encodes at a specific manual slider quality
+ * strictly capped under 2,000,000 bytes at the fitted dimensions.
+ */
+export async function runEncodeSearch(
+  params: EncodeParams,
+  createSurface: CreateSurfaceFn,
+  isCancelled: () => boolean,
+): Promise<EncodeOutput> {
+  assertNotCancelled(isCancelled);
+
+  if (params.mode === 'auto') {
+    return runAutoFitSearch(
+      params.crop,
+      params.format,
+      createSurface,
+      isCancelled,
+    );
+  }
+
+  const nativeDims = getNativeOutputDimensions(params.crop);
+
+  if (!isValidFitDimensions(params.fitDimensions, nativeDims)) {
+    const autoFit = await runAutoFitSearch(
+      params.crop,
+      params.format,
+      createSurface,
+      isCancelled,
+    );
+    const capQ = autoFit.twoMbQuality;
+    const requestedQ = clampQuality(params.quality, QUALITY_SLIDER_MIN, capQ);
+    if (requestedQ >= capQ - 1e-6) {
+      return autoFit;
+    }
+    return encodeManualAtDimensions(
+      params.crop,
+      params.format,
+      { width: autoFit.width, height: autoFit.height },
+      nativeDims,
+      requestedQ,
+      capQ,
+      createSurface,
+      isCancelled,
+    );
+  }
+
+  const capQ =
+    params.maxAllowedQuality !== undefined
+      ? clampQuality(params.maxAllowedQuality, QUALITY_SLIDER_MIN, QUALITY_MAX)
+      : QUALITY_MAX;
+  const requestedQ = clampQuality(params.quality, QUALITY_SLIDER_MIN, capQ);
+
+  return encodeManualAtDimensions(
+    params.crop,
+    params.format,
+    params.fitDimensions,
+    nativeDims,
+    requestedQ,
+    capQ,
+    createSurface,
+    isCancelled,
+  );
 }

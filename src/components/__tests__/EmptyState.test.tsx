@@ -66,6 +66,7 @@ describe('EmptyState', () => {
       'input[type="file"]',
     ) as HTMLInputElement | null;
     expect(input?.getAttribute('accept')).toBe('image/*,.heic,.heif');
+    expect(input?.hasAttribute('capture')).toBe(false);
   });
 
   it('shows decoding filename + indeterminate progressbar in aria-live and supports Cancel', async () => {
@@ -228,5 +229,67 @@ describe('EmptyState', () => {
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(liveRegion.textContent).toBe('');
+  });
+
+  it('uses the first file with a clear notice on multi-file drop and guides users on web URL drops', async () => {
+    const decodeSpy = vi
+      .spyOn(decodeModule, 'decodeImage')
+      .mockResolvedValue({
+        bitmap: {
+          width: 900,
+          height: 600,
+          close: vi.fn(),
+        } as unknown as ImageBitmap,
+        width: 900,
+        height: 600,
+        wasDownscaled: false,
+        originalSize: { width: 900, height: 600 },
+      });
+
+    await act(async () => {
+      root.render(<EmptyState />);
+    });
+
+    const dropzone = container.querySelector('.dropzone')!;
+    const first = makeValidPngFile('first.png');
+    const second = makeValidPngFile('second.png');
+
+    await act(async () => {
+      const multiDrop = new Event('drop', {
+        bubbles: true,
+        cancelable: true,
+      }) as DragEvent;
+      Object.defineProperty(multiDrop, 'dataTransfer', {
+        value: { files: [first, second], items: [] },
+      });
+      dropzone.dispatchEvent(multiDrop);
+    });
+
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    expect(decodeSpy.mock.calls[0][0]).toBe(first);
+    expect(container.textContent).toContain(
+      'Multiple files dropped — using the first file.',
+    );
+
+    // Dropping a browser-tab image URL without a File shows a save-first message
+    await act(async () => {
+      const urlDrop = new Event('drop', {
+        bubbles: true,
+        cancelable: true,
+      }) as DragEvent;
+      Object.defineProperty(urlDrop, 'dataTransfer', {
+        value: {
+          files: [],
+          items: [],
+          types: ['text/uri-list'],
+          getData: (t: string) =>
+            t === 'text/uri-list' ? 'https://example.com/photo.jpg' : '',
+        },
+      });
+      dropzone.dispatchEvent(urlDrop);
+    });
+
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('Save the image to your device first');
   });
 });

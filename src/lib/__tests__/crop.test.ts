@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MAX_CROP_ZOOM,
+  DEFAULT_FRAME_WIDTH_PX,
   clampCropState,
   createDefaultCropState,
   getBaseCoverCropSize,
   getCropRect,
+  getMaxCropZoom,
   getNativeOutputDimensions,
   isDefaultCropState,
   isLowResolutionCrop,
@@ -29,20 +30,48 @@ describe('crop geometry', () => {
     expect(tallBase.height).toBe(1500);
   });
 
+  it('computes native max zoom from frame pixel width and never upscales small images', () => {
+    expect(getMaxCropZoom(100, 100, 360)).toBe(1);
+    expect(getMaxCropZoom(360, 540, 360)).toBe(1);
+    expect(getMaxCropZoom(4000, 6000, 400)).toBe(10);
+    expect(getMaxCropZoom(6000, 4000, 400)).toBeCloseTo(
+      (4000 * (2 / 3)) / 400,
+      5,
+    );
+    expect(getMaxCropZoom(3000, 2000)).toBeCloseTo(
+      (4000 / 3) / DEFAULT_FRAME_WIDTH_PX,
+      5,
+    );
+  });
+
   it('clamps pan and zoom so the 2:3 frame never reveals empty space outside image bounds', () => {
+    const expectedMaxZoom = getMaxCropZoom(3000, 2000, 360);
     const clamped = clampCropState(
       { zoom: 50, centerX: -500, centerY: 99999 },
       3000,
       2000,
+      expectedMaxZoom,
     );
-    expect(clamped.zoom).toBe(MAX_CROP_ZOOM);
+    expect(clamped.zoom).toBeCloseTo(expectedMaxZoom, 5);
 
-    const rect = getCropRect(clamped, 3000, 2000);
+    const rect = getCropRect(clamped, 3000, 2000, expectedMaxZoom);
     expect(rect.x).toBeGreaterThanOrEqual(0);
     expect(rect.y).toBeGreaterThanOrEqual(0);
     expect(rect.x + rect.width).toBeLessThanOrEqual(3000 + 1e-6);
     expect(rect.y + rect.height).toBeLessThanOrEqual(2000 + 1e-6);
     expect(rect.width / rect.height).toBeCloseTo(2 / 3, 5);
+
+    // Small image locked to zoom = 1
+    const smallZoomed = zoomCropAroundPoint(
+      createDefaultCropState(100, 100),
+      2,
+      0.5,
+      0.5,
+      100,
+      100,
+      getMaxCropZoom(100, 100, 360),
+    );
+    expect(smallZoomed.zoom).toBe(1);
   });
 
   it('produces exact integer 2:3 output dimensions without upscaling small sources', () => {

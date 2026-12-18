@@ -43,7 +43,7 @@
 
 .dropzone__trigger:disabled {
   cursor: wait;
-  opacity: 0.72;
+  background-color: var(--color-surface-hover);
 }
 
 .dropzone__icon {
@@ -92,6 +92,12 @@
 .dropzone[data-dragging='true'] .dropzone__cta {
   color: var(--color-accent-hover);
   text-decoration-color: var(--color-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dropzone[data-dragging='true'] .dropzone__icon {
+    transform: none;
+  }
 }
 
 @media (max-width: 420px) {

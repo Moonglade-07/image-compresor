@@ -1,4 +1,5 @@
 import type { CropRect } from './crop';
+import type { FitTargetDimensions } from './encodeCore';
 
 export type EncodableFormat = 'image/jpeg' | 'image/webp' | 'image/avif';
 
@@ -54,6 +55,8 @@ export interface EncodeJobRequest {
   format: EncodableFormat;
   mode: 'auto' | 'manual';
   quality: number;
+  fitDimensions?: FitTargetDimensions;
+  maxAllowedQuality?: number;
 }
 
 export interface EncodeCancelRequest {
@@ -75,6 +78,7 @@ export interface EncodeSuccessResponse {
   height: number;
   quality: number;
   twoMbQuality: number;
+  maxAllowedQuality: number;
   fitsAtMaxQuality: boolean;
   wasResizedToFit: boolean;
 }

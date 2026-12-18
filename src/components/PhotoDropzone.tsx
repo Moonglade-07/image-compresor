@@ -6,38 +6,25 @@ import {
   type ClipboardEvent,
   type DragEvent,
 } from 'react';
+import {
+  describeTransfer,
+  isPasteHandled,
+  markDropHandled,
+  markPasteHandled,
+} from '../lib/dropFiles';
 import { prefetchHeicDecoder } from '../lib/heic';
 import './PhotoDropzone.css';
 
 interface PhotoDropzoneProps {
-  onFileSelect: (file: File) => void;
+  onFileSelect: (file: File, notice?: string | null) => void;
+  onTransferMessage?: (message: string) => void;
   describedById?: string;
   disabled?: boolean;
 }
 
-function getFileFromDataTransfer(dataTransfer: DataTransfer | null): File | null {
-  if (!dataTransfer) {
-    return null;
-  }
-  if (dataTransfer.files && dataTransfer.files.length > 0) {
-    return dataTransfer.files[0];
-  }
-  if (dataTransfer.items) {
-    for (let i = 0; i < dataTransfer.items.length; i += 1) {
-      const item = dataTransfer.items[i];
-      if (item.kind === 'file') {
-        const file = item.getAsFile();
-        if (file) {
-          return file;
-        }
-      }
-    }
-  }
-  return null;
-}
-
 export function PhotoDropzone({
   onFileSelect,
+  onTransferMessage,
   describedById,
   disabled = false,
 }: PhotoDropzoneProps) {
@@ -45,13 +32,15 @@ export function PhotoDropzone({
   const inputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const onFileSelectRef = useRef(onFileSelect);
+  const onTransferMessageRef = useRef(onTransferMessage);
   const [isDragging, setIsDragging] = useState(false);
 
   onFileSelectRef.current = onFileSelect;
+  onTransferMessageRef.current = onTransferMessage;
 
   useEffect(() => {
     const handleWindowPaste = (event: globalThis.ClipboardEvent) => {
-      if (disabled) {
+      if (disabled || isPasteHandled(event)) {
         return;
       }
       if (
@@ -60,10 +49,11 @@ export function PhotoDropzone({
       ) {
         return;
       }
-      const file = getFileFromDataTransfer(event.clipboardData);
-      if (file) {
+      const payload = describeTransfer(event.clipboardData, 'paste');
+      if (payload.kind === 'file') {
         event.preventDefault();
-        onFileSelectRef.current(file);
+        markPasteHandled(event);
+        onFileSelectRef.current(payload.file, payload.notice);
       }
     };
 
@@ -79,16 +69,19 @@ export function PhotoDropzone({
   };
 
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      onFileSelect(file);
+    const files = event.target.files;
+    if (files && files.length > 0) {
+      const notice =
+        files.length > 1
+          ? 'Multiple files selected — using the first file.'
+          : null;
+      onFileSelect(files[0], notice);
     }
     event.target.value = '';
   };
 
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    event.stopPropagation();
     if (disabled) {
       return;
     }
@@ -99,7 +92,6 @@ export function PhotoDropzone({
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    event.stopPropagation();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = disabled ? 'none' : 'copy';
     }
@@ -107,7 +99,6 @@ export function PhotoDropzone({
 
   const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    event.stopPropagation();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
       setIsDragging(false);
@@ -116,26 +107,29 @@ export function PhotoDropzone({
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    event.stopPropagation();
     dragDepthRef.current = 0;
     setIsDragging(false);
     if (disabled) {
       return;
     }
-    const file = getFileFromDataTransfer(event.dataTransfer);
-    if (file) {
-      onFileSelect(file);
+    markDropHandled(event.nativeEvent);
+    const payload = describeTransfer(event.dataTransfer, 'drop');
+    if (payload.kind === 'file') {
+      onFileSelect(payload.file, payload.notice);
+    } else if (payload.kind === 'non-file-url') {
+      onTransferMessage?.(payload.message);
     }
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
-    if (disabled) {
+    if (disabled || isPasteHandled(event.nativeEvent)) {
       return;
     }
-    const file = getFileFromDataTransfer(event.clipboardData);
-    if (file) {
+    const payload = describeTransfer(event.clipboardData, 'paste');
+    if (payload.kind === 'file') {
       event.preventDefault();
-      onFileSelect(file);
+      markPasteHandled(event.nativeEvent);
+      onFileSelect(payload.file, payload.notice);
     }
   };
 

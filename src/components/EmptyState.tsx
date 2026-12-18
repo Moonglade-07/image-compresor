@@ -1,104 +1,63 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import {
-  DecodeAbortedError,
-  DecodeError,
-  decodeImage,
-  type DecodedImage,
-} from '../lib/decode';
+import { useId, useState } from 'react';
+import type { DecodedImage } from '../lib/decodeTypes';
+import { useImageDecoder, type DecodeFeedback } from '../lib/useImageDecoder';
 import { PhotoDropzone } from './PhotoDropzone';
 import './EmptyState.css';
 
-type EmptyStateFeedback =
-  | { kind: 'decoding'; fileName: string }
-  | { kind: 'decoded'; fileName: string; decoded: DecodedImage }
-  | { kind: 'error'; message: string; file: File }
-  | null;
-
 interface EmptyStateProps {
   onDecoded?: (file: File, decoded: DecodedImage) => void;
+  feedback?: DecodeFeedback;
+  onSelectFile?: (file: File, notice?: string | null) => void;
+  onCancelDecode?: () => void;
+  transferNotice?: string | null;
+  onTransferMessage?: (message: string | null) => void;
 }
 
-type DebugWindow = Window & {
-  __lastDecodedImage?: DecodedImage;
-};
-
-export function EmptyState({ onDecoded }: EmptyStateProps) {
+export function EmptyState({
+  onDecoded,
+  feedback: controlledFeedback,
+  onSelectFile: controlledSelectFile,
+  onCancelDecode: controlledCancelDecode,
+  transferNotice: controlledNotice,
+  onTransferMessage: controlledTransferMessage,
+}: EmptyStateProps) {
   const headingId = useId();
   const privacyId = useId();
-  const requestIdRef = useRef(0);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const activeBitmapRef = useRef<ImageBitmap | null>(null);
-  const [feedback, setFeedback] = useState<EmptyStateFeedback>(null);
 
-  const releaseActiveBitmap = () => {
-    activeBitmapRef.current?.close?.();
-    activeBitmapRef.current = null;
-    if (typeof window !== 'undefined') {
-      delete (window as DebugWindow).__lastDecodedImage;
+  const internalDecoder = useImageDecoder(onDecoded);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+
+  const isControlled = controlledSelectFile !== undefined;
+  const feedback = isControlled
+    ? (controlledFeedback ?? null)
+    : internalDecoder.feedback;
+  const transferNotice = isControlled ? (controlledNotice ?? null) : localNotice;
+
+  const handleFileSelect = (file: File, notice?: string | null) => {
+    if (isControlled) {
+      controlledSelectFile(file, notice);
+    } else {
+      setLocalNotice(notice ?? null);
+      void internalDecoder.decodeFile(file);
     }
   };
 
-  useEffect(() => {
-    return () => {
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
-      releaseActiveBitmap();
-    };
-  }, []);
-
-  const handleFileSelect = async (file: File) => {
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    const requestId = ++requestIdRef.current;
-    releaseActiveBitmap();
-    setFeedback({ kind: 'decoding', fileName: file.name });
-
-    try {
-      const decoded = await decodeImage(file, { signal: controller.signal });
-      if (controller.signal.aborted || requestId !== requestIdRef.current) {
-        decoded.bitmap.close?.();
-        return;
-      }
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
-      }
-      if (onDecoded) {
-        setFeedback(null);
-        onDecoded(file, decoded);
-      } else {
-        activeBitmapRef.current = decoded.bitmap;
-        if (typeof window !== 'undefined') {
-          (window as DebugWindow).__lastDecodedImage = decoded;
-        }
-        setFeedback({ kind: 'decoded', fileName: file.name, decoded });
-      }
-    } catch (error) {
-      if (
-        error instanceof DecodeAbortedError ||
-        controller.signal.aborted ||
-        requestId !== requestIdRef.current
-      ) {
-        return;
-      }
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
-      }
-      const message =
-        error instanceof DecodeError
-          ? error.message
-          : "Couldn't open that file. Please try another photo.";
-      setFeedback({ kind: 'error', message, file });
+  const handleTransferMessage = (message: string | null) => {
+    if (isControlled) {
+      controlledTransferMessage?.(message);
+    } else {
+      setLocalNotice(message);
     }
   };
 
   const handleClear = () => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
-    requestIdRef.current += 1;
-    releaseActiveBitmap();
-    setFeedback(null);
+    if (isControlled) {
+      controlledCancelDecode?.();
+      controlledTransferMessage?.(null);
+    } else {
+      internalDecoder.cancelOrClear();
+      setLocalNotice(null);
+    }
   };
 
   return (
@@ -117,6 +76,7 @@ export function EmptyState({ onDecoded }: EmptyStateProps) {
           <PhotoDropzone
             describedById={privacyId}
             onFileSelect={handleFileSelect}
+            onTransferMessage={(msg) => handleTransferMessage(msg)}
           />
         </div>
 
@@ -152,6 +112,19 @@ export function EmptyState({ onDecoded }: EmptyStateProps) {
           aria-live="polite"
           aria-atomic="true"
         >
+          {transferNotice && (
+            <div className="empty-state__notice">
+              <span className="empty-state__notice-text">{transferNotice}</span>
+              <button
+                type="button"
+                className="empty-state__notice-action empty-state__notice-action--muted"
+                onClick={() => handleTransferMessage(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {feedback?.kind === 'decoding' && (
             <div className="empty-state__notice empty-state__notice--decoding">
               <div className="empty-state__decoding-row">
@@ -186,7 +159,7 @@ export function EmptyState({ onDecoded }: EmptyStateProps) {
                 <button
                   type="button"
                   className="empty-state__notice-action"
-                  onClick={() => void handleFileSelect(feedback.file)}
+                  onClick={() => handleFileSelect(feedback.file)}
                 >
                   Retry
                 </button>

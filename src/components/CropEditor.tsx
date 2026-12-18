@@ -5,19 +5,23 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type KeyboardEvent,
   type PointerEvent,
 } from 'react';
 import {
-  MAX_CROP_ZOOM,
+  DEFAULT_FRAME_WIDTH_PX,
+  clampCropState,
   createDefaultCropState,
   getCropRect,
+  getMaxCropZoom,
   getNativeOutputDimensions,
   isDefaultCropState,
   isLowResolutionCrop,
   panCropByFraction,
   panCropByFrameDelta,
   zoomCropAroundPoint,
+  type CropRect,
   type CropState,
 } from '../lib/crop';
 import type { DecodedImage } from '../lib/decodeTypes';
@@ -35,42 +39,81 @@ import {
   TARGET_MAX_BYTES,
 } from '../lib/encodeCore';
 import { formatFileSize } from '../lib/formats';
+import type { DecodeFeedback } from '../lib/useImageDecoder';
 import type { EncodableFormat } from '../lib/workerTypes';
 import './CropEditor.css';
 
 interface CropEditorProps {
   file: File;
   decoded: DecodedImage;
-  onChooseAnother: () => void;
+  onStartOver: () => void;
+  onReplaceFile?: (file: File, notice?: string | null) => void;
+  replaceFeedback?: DecodeFeedback;
+  onCancelReplace?: () => void;
+  transferNotice?: string | null;
+  onDismissTransferNotice?: () => void;
 }
 
-type EncodeUiState =
-  | { status: 'calculating' }
-  | { status: 'ready'; result: EncodeOutput }
-  | { status: 'error'; message: string };
+interface FitCacheEntry {
+  cropKey: string;
+  format: EncodableFormat;
+  width: number;
+  height: number;
+  twoMbQuality: number;
+  wasResizedToFit: boolean;
+}
 
-const ENCODE_DEBOUNCE_MS = 160;
+export const ENCODE_PAUSE_MS = 250;
+const INITIAL_ENCODE_DELAY_MS = 16;
 const ARIA_LIVE_THROTTLE_MS = 1000;
+
+function buildCropKey(rect: CropRect): string {
+  return `${rect.x.toFixed(3)},${rect.y.toFixed(3)},${rect.width.toFixed(3)},${rect.height.toFixed(3)}`;
+}
+
+function buildParamsKey(
+  cropKey: string,
+  format: EncodableFormat,
+  mode: 'auto' | 'manual',
+  quality: number,
+): string {
+  return `${cropKey}|${format}|${mode}|${mode === 'auto' ? 'auto' : quality.toFixed(2)}`;
+}
 
 export function CropEditor({
   file,
   decoded,
-  onChooseAnother,
+  onStartOver,
+  onReplaceFile,
+  replaceFeedback = null,
+  onCancelReplace,
+  transferNotice = null,
+  onDismissTransferNotice,
 }: CropEditorProps) {
   const headingId = useId();
   const cropHelpId = useId();
   const zoomSliderId = useId();
   const qualitySliderId = useId();
+  const qualityNoteId = useId();
 
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
   const encodeSessionRef = useRef<EncodeSession | null>(null);
-  const jobSeqRef = useRef(0);
   const sourceReadyRef = useRef<Promise<void> | null>(null);
+  const sourceFailedRef = useRef(false);
+  const jobSeqRef = useRef(0);
+  const fitCacheRef = useRef<FitCacheEntry | null>(null);
+  const hasReadyResultRef = useRef(false);
+  const wasInteractingRef = useRef(false);
+  const forceImmediateRef = useRef(false);
+  const prevInputsKeyRef = useRef<string | null>(null);
   const lastLiveAnnounceAtRef = useRef(0);
   const liveThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [frameWidthPx, setFrameWidthPx] = useState(DEFAULT_FRAME_WIDTH_PX);
   const [crop, setCrop] = useState<CropState>(() =>
     createDefaultCropState(decoded.width, decoded.height),
   );
@@ -82,21 +125,41 @@ export function CropEditor({
   const [mode, setMode] = useState<'auto' | 'manual'>('auto');
   const [manualQuality, setManualQuality] = useState<number>(QUALITY_MAX);
   const [lastTwoMbQuality, setLastTwoMbQuality] = useState<number>(QUALITY_MAX);
-  const [encodeState, setEncodeState] = useState<EncodeUiState>({
-    status: 'calculating',
-  });
+  const [lastReadyResult, setLastReadyResult] = useState<EncodeOutput | null>(
+    null,
+  );
+  const [encodedKey, setEncodedKey] = useState<string | null>(null);
+  const [isEncoding, setIsEncoding] = useState(false);
+  const [encodeError, setEncodeError] = useState<string | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [retryToken, setRetryToken] = useState(0);
 
+  const maxZoom = useMemo(
+    () => getMaxCropZoom(decoded.width, decoded.height, frameWidthPx),
+    [decoded.width, decoded.height, frameWidthPx],
+  );
+  const isZoomDisabled = maxZoom <= 1;
+
   const cropRect = useMemo(
-    () => getCropRect(crop, decoded.width, decoded.height),
-    [crop, decoded.width, decoded.height],
+    () => getCropRect(crop, decoded.width, decoded.height, maxZoom),
+    [crop, decoded.width, decoded.height, maxZoom],
   );
 
   const nativeOutDims = useMemo(
     () => getNativeOutputDimensions(cropRect),
     [cropRect],
+  );
+
+  const cropKey = useMemo(() => buildCropKey(cropRect), [cropRect]);
+  const capQuality = Math.max(QUALITY_SLIDER_MIN, lastTwoMbQuality);
+  const effectiveManualQuality = Math.min(
+    capQuality,
+    Math.max(QUALITY_SLIDER_MIN, manualQuality),
+  );
+  const currentParamsKey = useMemo(
+    () => buildParamsKey(cropKey, format, mode, effectiveManualQuality),
+    [cropKey, format, mode, effectiveManualQuality],
   );
 
   const isLowRes = isLowResolutionCrop(nativeOutDims);
@@ -115,18 +178,51 @@ export function CropEditor({
     };
   }, []);
 
-  // Reset crop & initialize encoder source whenever decoded image changes
+  // Clamp zoom if frame size grows and reduces native max zoom
   useEffect(() => {
+    setCrop((prev) =>
+      prev.zoom > maxZoom
+        ? clampCropState(prev, decoded.width, decoded.height, maxZoom)
+        : prev,
+    );
+  }, [maxZoom, decoded.width, decoded.height]);
+
+  // Reset crop, fit cache, encoder session, and focus <h1> whenever a new photo loads
+  useEffect(() => {
+    jobSeqRef.current += 1;
+    fitCacheRef.current = null;
+    hasReadyResultRef.current = false;
+    prevInputsKeyRef.current = null;
+    wasInteractingRef.current = false;
+    forceImmediateRef.current = false;
+    pointersRef.current.clear();
+
+    setIsInteracting(false);
     setCrop(createDefaultCropState(decoded.width, decoded.height));
     setMode('auto');
     setManualQuality(QUALITY_MAX);
     setLastTwoMbQuality(QUALITY_MAX);
+    setLastReadyResult(null);
+    setEncodedKey(null);
+    setIsEncoding(false);
+    setEncodeError(null);
 
     const session = new EncodeSession();
     encodeSessionRef.current = session;
-    sourceReadyRef.current = session.setSource(decoded.bitmap);
+    sourceFailedRef.current = false;
+    sourceReadyRef.current = session.setSource(decoded.bitmap).catch((err) => {
+      sourceFailedRef.current = true;
+      throw err;
+    });
+
+    headingRef.current?.focus({ preventScroll: true });
+    lastLiveAnnounceAtRef.current = Date.now();
+    setLiveAnnouncement(
+      `Photo loaded, ${decoded.originalSize.width} by ${decoded.originalSize.height}.`,
+    );
 
     return () => {
+      jobSeqRef.current += 1;
       session.dispose();
       if (encodeSessionRef.current === session) {
         encodeSessionRef.current = null;
@@ -184,12 +280,23 @@ export function CropEditor({
 
   useEffect(() => {
     const frame = frameRef.current;
-    if (!frame || typeof ResizeObserver === 'undefined') {
+    if (!frame) return;
+
+    const updateFrameMetrics = () => {
+      const rect = frame.getBoundingClientRect();
+      if (rect.width > 0) {
+        const rounded = Math.round(rect.width);
+        setFrameWidthPx((prev) => (prev === rounded ? prev : rounded));
+      }
+      drawPreview();
+    };
+
+    updateFrameMetrics();
+
+    if (typeof ResizeObserver === 'undefined') {
       return;
     }
-    const observer = new ResizeObserver(() => {
-      drawPreview();
-    });
+    const observer = new ResizeObserver(updateFrameMetrics);
     observer.observe(frame);
     return () => observer.disconnect();
   }, [drawPreview]);
@@ -201,6 +308,8 @@ export function CropEditor({
 
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      if (maxZoom <= 1) return;
+
       const rect = frame.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const normX = (event.clientX - rect.left) / rect.width;
@@ -215,26 +324,95 @@ export function CropEditor({
           normY,
           decoded.width,
           decoded.height,
+          maxZoom,
         ),
       );
     };
 
     frame.addEventListener('wheel', onWheel, { passive: false });
     return () => frame.removeEventListener('wheel', onWheel);
-  }, [decoded.width, decoded.height]);
+  }, [decoded.width, decoded.height, maxZoom]);
 
-  // Debounced encoding with job-id cancellation so stale numbers never display
+  // Clear stale error automatically whenever crop/format/mode/quality inputs change
+  useEffect(() => {
+    if (prevInputsKeyRef.current === null) {
+      prevInputsKeyRef.current = currentParamsKey;
+      return;
+    }
+    if (prevInputsKeyRef.current !== currentParamsKey) {
+      prevInputsKeyRef.current = currentParamsKey;
+      setEncodeError(null);
+    }
+  }, [currentParamsKey]);
+
+  // Pause active encode while a replacement file is decoding, and resume if cancelled
+  const isReplacing = replaceFeedback?.kind === 'decoding';
+  const prevReplacingRef = useRef(false);
+  useEffect(() => {
+    if (isReplacing) {
+      prevReplacingRef.current = true;
+      jobSeqRef.current += 1;
+      encodeSessionRef.current?.cancelActiveJob();
+      setIsEncoding(false);
+    } else if (prevReplacingRef.current) {
+      prevReplacingRef.current = false;
+      if (encodedKey !== currentParamsKey) {
+        forceImmediateRef.current = true;
+        setRetryToken((t) => t + 1);
+      }
+    }
+  }, [isReplacing, encodedKey, currentParamsKey]);
+
+  // Gesture-end / 250ms-pause encoding scheduler
   useEffect(() => {
     const session = encodeSessionRef.current;
-    if (!session) return;
+    if (!session || isReplacing) {
+      return;
+    }
+
+    if (isInteracting) {
+      wasInteractingRef.current = true;
+      jobSeqRef.current += 1;
+      session.cancelActiveJob();
+      setIsEncoding(false);
+      return;
+    }
+
+    if (encodeError !== null) {
+      return;
+    }
+
+    if (encodedKey === currentParamsKey && !forceImmediateRef.current) {
+      wasInteractingRef.current = false;
+      return;
+    }
+
+    const fromGestureEnd = wasInteractingRef.current;
+    const isForcedImmediate = forceImmediateRef.current;
+    wasInteractingRef.current = false;
+    forceImmediateRef.current = false;
+
+    const delayMs =
+      fromGestureEnd || isForcedImmediate
+        ? 0
+        : !hasReadyResultRef.current
+          ? INITIAL_ENCODE_DELAY_MS
+          : ENCODE_PAUSE_MS;
 
     const jobSeq = ++jobSeqRef.current;
     session.cancelActiveJob();
-    setEncodeState({ status: 'calculating' });
 
-    const timerId = setTimeout(() => {
+    const runJob = () => {
+      setIsEncoding(true);
       void (async () => {
         try {
+          if (sourceFailedRef.current) {
+            sourceFailedRef.current = false;
+            sourceReadyRef.current = session.setSource(decoded.bitmap).catch((err) => {
+              sourceFailedRef.current = true;
+              throw err;
+            });
+          }
           if (sourceReadyRef.current) {
             await sourceReadyRef.current;
           }
@@ -242,19 +420,59 @@ export function CropEditor({
             return;
           }
 
+          const cachedFit = fitCacheRef.current;
+          const hasMatchingFit =
+            cachedFit !== null &&
+            cachedFit.cropKey === cropKey &&
+            cachedFit.format === format;
+
           const result = await session.encode({
             crop: cropRect,
             format,
             mode,
-            quality: manualQuality,
+            quality: effectiveManualQuality,
+            fitDimensions:
+              mode === 'manual' && hasMatchingFit
+                ? { width: cachedFit.width, height: cachedFit.height }
+                : undefined,
+            maxAllowedQuality:
+              mode === 'manual' && hasMatchingFit
+                ? cachedFit.twoMbQuality
+                : undefined,
           });
 
           if (jobSeq !== jobSeqRef.current) {
             return;
           }
 
+          fitCacheRef.current = {
+            cropKey,
+            format,
+            width: result.width,
+            height: result.height,
+            twoMbQuality: result.twoMbQuality,
+            wasResizedToFit: result.wasResizedToFit,
+          };
+
+          const resolvedKey = buildParamsKey(
+            cropKey,
+            format,
+            mode,
+            result.quality,
+          );
+          if (
+            mode === 'manual' &&
+            Math.abs(effectiveManualQuality - result.quality) > 1e-6
+          ) {
+            setManualQuality(result.quality);
+          }
+          prevInputsKeyRef.current = resolvedKey;
+          hasReadyResultRef.current = true;
           setLastTwoMbQuality(result.twoMbQuality);
-          setEncodeState({ status: 'ready', result });
+          setLastReadyResult(result);
+          setEncodedKey(resolvedKey);
+          setEncodeError(null);
+          setIsEncoding(false);
         } catch (error) {
           if (
             error instanceof EncodeCancelledError ||
@@ -262,34 +480,63 @@ export function CropEditor({
           ) {
             return;
           }
-          setEncodeState({
-            status: 'error',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'Could not encode this crop.',
-          });
+          setIsEncoding(false);
+          setEncodeError(
+            error instanceof Error
+              ? error.message
+              : 'Could not encode this crop.',
+          );
         }
       })();
-    }, ENCODE_DEBOUNCE_MS);
+    };
 
+    if (delayMs === 0) {
+      runJob();
+      return () => {
+        jobSeqRef.current += 1;
+      };
+    }
+
+    const timerId = setTimeout(runJob, delayMs);
     return () => {
       clearTimeout(timerId);
+      jobSeqRef.current += 1;
     };
-  }, [cropRect, format, mode, manualQuality, retryToken]);
+  }, [
+    decoded,
+    cropRect,
+    cropKey,
+    format,
+    mode,
+    effectiveManualQuality,
+    currentParamsKey,
+    encodedKey,
+    isInteracting,
+    isReplacing,
+    encodeError,
+    retryToken,
+  ]);
 
-  // Manage object URL for Download link cleanly
+  // Manage exact Blob object URL lifecycle cleanly (no re-encode on Download)
+  const readyBlob = lastReadyResult?.blob ?? null;
   useEffect(() => {
-    if (encodeState.status !== 'ready') {
+    if (!readyBlob) {
       setDownloadUrl(null);
       return;
     }
-    const url = URL.createObjectURL(encodeState.result.blob);
+    const url = URL.createObjectURL(readyBlob);
     setDownloadUrl(url);
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [encodeState]);
+  }, [readyBlob]);
+
+  const isCurrentReady =
+    !isInteracting &&
+    !isEncoding &&
+    encodeError === null &&
+    lastReadyResult !== null &&
+    encodedKey === currentParamsKey;
 
   // Throttled aria-live output size announcements
   useEffect(() => {
@@ -298,11 +545,11 @@ export function CropEditor({
       liveThrottleTimerRef.current = null;
     }
 
-    if (encodeState.status !== 'ready') {
+    if (!isCurrentReady || !lastReadyResult) {
       return;
     }
 
-    const { blob, width, height } = encodeState.result;
+    const { blob, width, height } = lastReadyResult;
     const message = `Output size ${formatFileSize(blob.size)}, ${width} by ${height} pixels.`;
     const now = Date.now();
     const elapsed = now - lastLiveAnnounceAtRef.current;
@@ -316,7 +563,7 @@ export function CropEditor({
         setLiveAnnouncement(message);
       }, ARIA_LIVE_THROTTLE_MS - elapsed);
     }
-  }, [encodeState]);
+  }, [isCurrentReady, lastReadyResult]);
 
   useEffect(() => {
     return () => {
@@ -327,7 +574,11 @@ export function CropEditor({
   }, []);
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer ids
+    }
     pointersRef.current.set(event.pointerId, {
       x: event.clientX,
       y: event.clientY,
@@ -360,6 +611,7 @@ export function CropEditor({
           rect.height,
           decoded.width,
           decoded.height,
+          maxZoom,
         ),
       );
       return;
@@ -396,6 +648,7 @@ export function CropEditor({
             rect.height,
             decoded.width,
             decoded.height,
+            maxZoom,
           );
           return zoomCropAroundPoint(
             panned,
@@ -404,13 +657,26 @@ export function CropEditor({
             normY,
             decoded.width,
             decoded.height,
+            maxZoom,
           );
         });
       }
     }
   };
 
-  const handlePointerUpOrCancel = (event: PointerEvent<HTMLDivElement>) => {
+  const finishPointer = (
+    event: PointerEvent<HTMLDivElement>,
+    releaseCapture: boolean,
+  ) => {
+    if (releaseCapture) {
+      try {
+        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore synthetic event errors
+      }
+    }
     pointersRef.current.delete(event.pointerId);
     if (pointersRef.current.size === 0) {
       setIsInteracting(false);
@@ -423,54 +689,60 @@ export function CropEditor({
       case 'ArrowLeft':
         event.preventDefault();
         setCrop((prev) =>
-          panCropByFraction(prev, -step, 0, decoded.width, decoded.height),
+          panCropByFraction(prev, -step, 0, decoded.width, decoded.height, maxZoom),
         );
         break;
       case 'ArrowRight':
         event.preventDefault();
         setCrop((prev) =>
-          panCropByFraction(prev, step, 0, decoded.width, decoded.height),
+          panCropByFraction(prev, step, 0, decoded.width, decoded.height, maxZoom),
         );
         break;
       case 'ArrowUp':
         event.preventDefault();
         setCrop((prev) =>
-          panCropByFraction(prev, 0, -step, decoded.width, decoded.height),
+          panCropByFraction(prev, 0, -step, decoded.width, decoded.height, maxZoom),
         );
         break;
       case 'ArrowDown':
         event.preventDefault();
         setCrop((prev) =>
-          panCropByFraction(prev, 0, step, decoded.width, decoded.height),
+          panCropByFraction(prev, 0, step, decoded.width, decoded.height, maxZoom),
         );
         break;
       case '+':
       case '=':
         event.preventDefault();
-        setCrop((prev) =>
-          zoomCropAroundPoint(
-            prev,
-            prev.zoom * (event.shiftKey ? 1.25 : 1.1),
-            0.5,
-            0.5,
-            decoded.width,
-            decoded.height,
-          ),
-        );
+        if (maxZoom > 1) {
+          setCrop((prev) =>
+            zoomCropAroundPoint(
+              prev,
+              prev.zoom * (event.shiftKey ? 1.25 : 1.1),
+              0.5,
+              0.5,
+              decoded.width,
+              decoded.height,
+              maxZoom,
+            ),
+          );
+        }
         break;
       case '-':
       case '_':
         event.preventDefault();
-        setCrop((prev) =>
-          zoomCropAroundPoint(
-            prev,
-            prev.zoom / (event.shiftKey ? 1.25 : 1.1),
-            0.5,
-            0.5,
-            decoded.width,
-            decoded.height,
-          ),
-        );
+        if (maxZoom > 1) {
+          setCrop((prev) =>
+            zoomCropAroundPoint(
+              prev,
+              prev.zoom / (event.shiftKey ? 1.25 : 1.1),
+              0.5,
+              0.5,
+              decoded.width,
+              decoded.height,
+              maxZoom,
+            ),
+          );
+        }
         break;
     }
   };
@@ -481,67 +753,129 @@ export function CropEditor({
     setManualQuality(QUALITY_MAX);
   };
 
+  const handleRetryEncode = () => {
+    forceImmediateRef.current = true;
+    setEncodeError(null);
+    setRetryToken((t) => t + 1);
+  };
+
+  const handleReplaceInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (files && files.length > 0 && onReplaceFile) {
+      const notice =
+        files.length > 1
+          ? 'Multiple files selected — using the first file.'
+          : null;
+      onReplaceFile(files[0], notice);
+    }
+    event.target.value = '';
+  };
+
   const displayedSliderQuality =
     mode === 'auto'
-      ? encodeState.status === 'ready'
-        ? encodeState.result.quality
-        : lastTwoMbQuality
-      : manualQuality;
+      ? lastReadyResult
+        ? Math.min(capQuality, lastReadyResult.quality)
+        : capQuality
+      : effectiveManualQuality;
 
-  const twoMbMarkerPercent = Math.min(
-    100,
-    Math.max(
-      0,
-      ((lastTwoMbQuality - QUALITY_SLIDER_MIN) /
-        (QUALITY_MAX - QUALITY_SLIDER_MIN)) *
-        100,
-    ),
-  );
-
+  const isQualityCappedBelowMax = capQuality < QUALITY_MAX - 1e-6;
   const downscaledMegapixels = (
     (decoded.width * decoded.height) /
     1_000_000
   ).toFixed(1);
 
-  const outputFilename = buildOutputFilename(file.name, format);
+  const outputFilename = buildOutputFilename(
+    file.name,
+    lastReadyResult?.format ?? format,
+  );
 
-  const renderSizeDelta = () => {
-    if (encodeState.status !== 'ready' || file.size <= 0) {
+  const renderSizeDelta = (result: EncodeOutput) => {
+    if (file.size <= 0) {
       return null;
     }
-    const ratio = (encodeState.result.blob.size - file.size) / file.size;
+    const ratio = (result.blob.size - file.size) / file.size;
     const pct = Math.round(Math.abs(ratio) * 100);
     return ratio <= 0 ? `-${pct}%` : `+${pct}%`;
+  };
+
+  const renderStatusText = (result: EncodeOutput) => {
+    if (result.fitsAtMaxQuality) {
+      return 'Fits under 2 MB at max quality — nothing is lost.';
+    }
+    const qPct = Math.round(result.quality * 100);
+    const capPct = Math.round(capQuality * 100);
+    if (result.wasResizedToFit) {
+      return isQualityCappedBelowMax
+        ? `Dimensions stepped down to ${result.width} × ${result.height} at ${qPct}% quality (2 MB cap ${capPct}%).`
+        : `Dimensions stepped down to ${result.width} × ${result.height} at ${qPct}% quality to fit under 2 MB.`;
+    }
+    if (result.blob.size >= TARGET_MAX_BYTES) {
+      return `Above 2 MB (${formatFileSize(result.blob.size)}).`;
+    }
+    if (isQualityCappedBelowMax) {
+      return mode === 'manual' && qPct < capPct
+        ? `${qPct}% quality — capped at ${capPct}% to stay under 2 MB.`
+        : `Optimized to fit under 2 MB at ${qPct}% quality (2 MB limit).`;
+    }
+    return `${qPct}% quality — fits under 2 MB.`;
   };
 
   return (
     <main className="crop-editor" aria-labelledby={headingId}>
       <div className="crop-editor__shell">
         <header className="crop-editor__topbar">
-          <button
-            type="button"
-            className="crop-editor__back"
-            onClick={onChooseAnother}
-          >
-            <svg
-              className="crop-editor__back-icon"
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
+          <div className="crop-editor__topbar-actions">
+            <button
+              type="button"
+              className="crop-editor__topbar-btn crop-editor__back"
+              onClick={onStartOver}
             >
-              <path
-                d="M10 3.5L5.5 8L10 12.5"
-                stroke="currentColor"
-                strokeWidth="1.25"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>Choose another photo</span>
-          </button>
+              <svg
+                className="crop-editor__back-icon"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M10 3.5L5.5 8L10 12.5"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Start over</span>
+            </button>
+
+            {onReplaceFile && (
+              <>
+                <button
+                  type="button"
+                  className="crop-editor__topbar-btn crop-editor__replace"
+                  onClick={() => replaceInputRef.current?.click()}
+                >
+                  Replace photo
+                </button>
+                <input
+                  ref={replaceInputRef}
+                  type="file"
+                  accept="image/*,.heic,.heif"
+                  onChange={handleReplaceInputChange}
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className="visually-hidden"
+                />
+              </>
+            )}
+          </div>
 
           <div className="crop-editor__file-meta">
-            <h1 id={headingId} className="crop-editor__file-name">
+            <h1
+              id={headingId}
+              ref={headingRef}
+              tabIndex={-1}
+              className="crop-editor__file-name"
+            >
               {file.name}
             </h1>
             <span>
@@ -549,6 +883,89 @@ export function CropEditor({
             </span>
           </div>
         </header>
+
+        {(transferNotice ||
+          replaceFeedback?.kind === 'decoding' ||
+          replaceFeedback?.kind === 'error') && (
+          <div
+            className="crop-editor__banner-stack"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {transferNotice && (
+              <div className="crop-editor__banner">
+                <span className="crop-editor__banner-text">
+                  {transferNotice}
+                </span>
+                {onDismissTransferNotice && (
+                  <button
+                    type="button"
+                    className="crop-editor__inline-btn crop-editor__inline-btn--muted"
+                    onClick={onDismissTransferNotice}
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            )}
+
+            {replaceFeedback?.kind === 'decoding' && (
+              <div className="crop-editor__banner crop-editor__banner--decoding">
+                <div className="crop-editor__banner-row">
+                  <span className="crop-editor__banner-text">
+                    Decoding <strong>{replaceFeedback.fileName}</strong>…
+                  </span>
+                  {onCancelReplace && (
+                    <button
+                      type="button"
+                      className="crop-editor__inline-btn"
+                      onClick={onCancelReplace}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <div
+                  className="crop-editor__progress"
+                  role="progressbar"
+                  aria-label={`Decoding ${replaceFeedback.fileName}`}
+                  aria-valuetext="Decoding replacement photo"
+                >
+                  <div className="crop-editor__progress-bar" />
+                </div>
+              </div>
+            )}
+
+            {replaceFeedback?.kind === 'error' && (
+              <div className="crop-editor__banner crop-editor__banner--error">
+                <span className="crop-editor__banner-text">
+                  {replaceFeedback.message}
+                </span>
+                <div className="crop-editor__banner-actions">
+                  {onReplaceFile && (
+                    <button
+                      type="button"
+                      className="crop-editor__inline-btn"
+                      onClick={() => onReplaceFile(replaceFeedback.file)}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  {onCancelReplace && (
+                    <button
+                      type="button"
+                      className="crop-editor__inline-btn crop-editor__inline-btn--muted"
+                      onClick={onCancelReplace}
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="crop-editor__workspace">
           <section
@@ -565,8 +982,9 @@ export function CropEditor({
               aria-describedby={cropHelpId}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUpOrCancel}
-              onPointerCancel={handlePointerUpOrCancel}
+              onPointerUp={(e) => finishPointer(e, true)}
+              onPointerCancel={(e) => finishPointer(e, true)}
+              onLostPointerCapture={(e) => finishPointer(e, false)}
               onKeyDown={handleFrameKeyDown}
             >
               <canvas ref={canvasRef} className="crop-editor__canvas" />
@@ -590,9 +1008,10 @@ export function CropEditor({
                 type="range"
                 className="crop-editor__slider"
                 min={1}
-                max={MAX_CROP_ZOOM}
-                step={0.05}
-                value={crop.zoom}
+                max={isZoomDisabled ? 1 : maxZoom}
+                step={maxZoom < 1.2 ? 0.01 : 0.05}
+                value={Math.min(crop.zoom, isZoomDisabled ? 1 : maxZoom)}
+                disabled={isZoomDisabled}
                 aria-label="Zoom"
                 onChange={(e) => {
                   const nextZoom = Number(e.target.value);
@@ -604,6 +1023,7 @@ export function CropEditor({
                       0.5,
                       decoded.width,
                       decoded.height,
+                      maxZoom,
                     ),
                   );
                 }}
@@ -626,7 +1046,7 @@ export function CropEditor({
               Scroll, pinch, or use the Zoom slider to zoom.
             </p>
 
-            {(decoded.wasDownscaled || isLowRes) && (
+            {(decoded.wasDownscaled || isLowRes || isZoomDisabled) && (
               <div className="crop-editor__notices">
                 {decoded.wasDownscaled && (
                   <p className="crop-editor__notice">
@@ -637,6 +1057,11 @@ export function CropEditor({
                   <p className="crop-editor__notice">
                     Low resolution — crop is {nativeOutDims.width} ×{' '}
                     {nativeOutDims.height} px and will not be upscaled.
+                  </p>
+                )}
+                {isZoomDisabled && (
+                  <p className="crop-editor__notice">
+                    Zoom disabled — photo is already at native resolution.
                   </p>
                 )}
               </div>
@@ -679,11 +1104,14 @@ export function CropEditor({
 
               <div className="crop-editor__quality-track">
                 <div
-                  className="crop-editor__marker"
-                  style={{ left: `${twoMbMarkerPercent}%` }}
+                  className="crop-editor__marker crop-editor__marker--cap"
                   aria-hidden="true"
                 >
-                  <span className="crop-editor__marker-label">2 MB</span>
+                  <span className="crop-editor__marker-label">
+                    {isQualityCappedBelowMax
+                      ? `2 MB cap · ${Math.round(capQuality * 100)}%`
+                      : '2 MB max'}
+                  </span>
                   <span className="crop-editor__marker-tick" />
                 </div>
 
@@ -692,13 +1120,20 @@ export function CropEditor({
                   type="range"
                   className="crop-editor__slider"
                   min={QUALITY_SLIDER_MIN}
-                  max={QUALITY_MAX}
+                  max={capQuality}
                   step={0.01}
                   value={displayedSliderQuality}
+                  disabled={capQuality <= QUALITY_SLIDER_MIN}
                   aria-label="Smaller to Sharper"
+                  aria-describedby={
+                    isQualityCappedBelowMax ? qualityNoteId : undefined
+                  }
                   aria-valuetext={`${Math.round(displayedSliderQuality * 100)} percent quality`}
                   onChange={(e) => {
-                    const nextQ = Number(e.target.value);
+                    const nextQ = Math.min(
+                      capQuality,
+                      Math.max(QUALITY_SLIDER_MIN, Number(e.target.value)),
+                    );
                     setMode('manual');
                     setManualQuality(nextQ);
                   }}
@@ -707,8 +1142,19 @@ export function CropEditor({
 
               <div className="crop-editor__quality-ends" aria-hidden="true">
                 <span>Smaller</span>
-                <span>Sharper</span>
+                <span>
+                  {isQualityCappedBelowMax
+                    ? `Sharper (${Math.round(capQuality * 100)}% max)`
+                    : 'Sharper'}
+                </span>
               </div>
+
+              {isQualityCappedBelowMax && (
+                <p id={qualityNoteId} className="crop-editor__quality-cap-note">
+                  Sharper end capped at {Math.round(capQuality * 100)}% so export
+                  stays under 2 MB.
+                </p>
+              )}
             </div>
 
             <div className="crop-editor__stats">
@@ -724,7 +1170,47 @@ export function CropEditor({
 
               <div className="crop-editor__stat">
                 <span className="crop-editor__stat-label">After</span>
-                {encodeState.status === 'calculating' ? (
+                {encodeError !== null ? (
+                  <>
+                    <span
+                      className="crop-editor__stat-value"
+                      data-testid="after-size"
+                    >
+                      Unavailable
+                    </span>
+                    <span className="crop-editor__stat-sub">Encode failed</span>
+                  </>
+                ) : isCurrentReady && lastReadyResult ? (
+                  <>
+                    <span
+                      className="crop-editor__stat-value"
+                      data-testid="after-size"
+                    >
+                      {formatFileSize(lastReadyResult.blob.size)}
+                    </span>
+                    <span className="crop-editor__stat-sub">
+                      {lastReadyResult.width} × {lastReadyResult.height}
+                      {renderSizeDelta(lastReadyResult)
+                        ? ` (${renderSizeDelta(lastReadyResult)})`
+                        : ''}
+                    </span>
+                  </>
+                ) : lastReadyResult ? (
+                  <>
+                    <span
+                      className="crop-editor__stat-value crop-editor__stat-value--dimmed"
+                      data-testid="after-size"
+                    >
+                      {formatFileSize(lastReadyResult.blob.size)}
+                    </span>
+                    <span
+                      className="crop-editor__stat-sub crop-editor__stat-updating"
+                      data-testid="after-status"
+                    >
+                      Updating
+                    </span>
+                  </>
+                ) : (
                   <>
                     <span
                       className="crop-editor__stat-value"
@@ -736,45 +1222,14 @@ export function CropEditor({
                       {nativeOutDims.width} × {nativeOutDims.height}
                     </span>
                   </>
-                ) : encodeState.status === 'ready' ? (
-                  <>
-                    <span
-                      className="crop-editor__stat-value"
-                      data-testid="after-size"
-                    >
-                      {formatFileSize(encodeState.result.blob.size)}
-                    </span>
-                    <span className="crop-editor__stat-sub">
-                      {encodeState.result.width} × {encodeState.result.height}
-                      {renderSizeDelta() ? ` (${renderSizeDelta()})` : ''}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span
-                      className="crop-editor__stat-value"
-                      data-testid="after-size"
-                    >
-                      Unavailable
-                    </span>
-                    <span className="crop-editor__stat-sub">Encode failed</span>
-                  </>
                 )}
               </div>
             </div>
 
-            {encodeState.status === 'ready' && (
+            {encodeError === null && lastReadyResult && (
               <div className="crop-editor__status-line">
-                <span>
-                  {encodeState.result.fitsAtMaxQuality
-                    ? 'Fits under 2 MB at max quality — nothing is lost.'
-                    : encodeState.result.wasResizedToFit
-                      ? `Dimensions stepped down to ${encodeState.result.width} × ${encodeState.result.height} at quality ${Math.round(encodeState.result.quality * 100)}% to fit under 2 MB.`
-                      : encodeState.result.blob.size >= TARGET_MAX_BYTES
-                        ? `Above 2 MB (${formatFileSize(encodeState.result.blob.size)}).`
-                        : `Optimized to fit under 2 MB at ${Math.round(encodeState.result.quality * 100)}% quality.`}
-                </span>
-                {encodeState.result.blob.size >= TARGET_MAX_BYTES && (
+                <span>{renderStatusText(lastReadyResult)}</span>
+                {lastReadyResult.blob.size >= TARGET_MAX_BYTES && (
                   <button
                     type="button"
                     className="crop-editor__inline-btn"
@@ -786,27 +1241,30 @@ export function CropEditor({
               </div>
             )}
 
-            {encodeState.status === 'error' && (
-              <div className="crop-editor__status-line crop-editor__status-line--error">
-                <span>{encodeState.message}</span>
+            {encodeError !== null && (
+              <div
+                className="crop-editor__status-line crop-editor__status-line--error"
+                role="alert"
+              >
+                <span>{encodeError}</span>
                 <button
                   type="button"
                   className="crop-editor__inline-btn"
-                  onClick={() => setRetryToken((t) => t + 1)}
+                  onClick={handleRetryEncode}
                 >
                   Retry
                 </button>
               </div>
             )}
 
-            {encodeState.status === 'ready' && downloadUrl ? (
+            {isCurrentReady && downloadUrl && lastReadyResult ? (
               <a
                 className="crop-editor__download"
                 href={downloadUrl}
                 download={outputFilename}
               >
-                Download {formatLabelForMime(format)} (
-                {formatFileSize(encodeState.result.blob.size)})
+                Download {formatLabelForMime(lastReadyResult.format)} (
+                {formatFileSize(lastReadyResult.blob.size)})
               </a>
             ) : (
               <button
@@ -814,9 +1272,11 @@ export function CropEditor({
                 className="crop-editor__download"
                 disabled
               >
-                {encodeState.status === 'calculating'
-                  ? 'Calculating…'
-                  : 'Download unavailable'}
+                {encodeError !== null
+                  ? 'Download unavailable'
+                  : lastReadyResult
+                    ? 'Updating…'
+                    : 'Calculating…'}
               </button>
             )}
 

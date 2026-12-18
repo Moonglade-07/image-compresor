@@ -1,6 +1,7 @@
 import type { CropRect } from './crop';
 import {
   EncodeCancelledError,
+  drawCropToCanvasContext,
   runEncodeSearch,
   type CreateSurfaceFn,
   type EncodeOutput,
@@ -103,33 +104,14 @@ function createHtmlCanvasSurfaceFactory(bitmap: ImageBitmap): CreateSurfaceFn {
       throw new Error('Could not initialize 2D canvas context.');
     }
 
-    if (format === 'image/jpeg') {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
-    } else {
-      ctx.clearRect(0, 0, width, height);
-    }
-
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(
-      bitmap,
-      crop.x,
-      crop.y,
-      crop.width,
-      crop.height,
-      0,
-      0,
-      width,
-      height,
-    );
+    drawCropToCanvasContext(ctx, bitmap, width, height, crop, format);
 
     return {
       encode: (quality: number) =>
         new Promise<Blob>((resolve, reject) => {
           canvas.toBlob(
             (blob) => {
-              if (!blob) {
+              if (!blob || blob.size === 0) {
                 reject(new Error('Failed to encode image on canvas.'));
                 return;
               }
@@ -216,6 +198,7 @@ export class EncodeSession {
         height: res.height,
         quality: res.quality,
         twoMbQuality: res.twoMbQuality,
+        maxAllowedQuality: res.maxAllowedQuality ?? res.twoMbQuality,
         fitsAtMaxQuality: res.fitsAtMaxQuality,
         wasResizedToFit: res.wasResizedToFit,
       });
@@ -298,6 +281,8 @@ export class EncodeSession {
           format: params.format,
           mode: params.mode,
           quality: params.quality,
+          fitDimensions: params.fitDimensions,
+          maxAllowedQuality: params.maxAllowedQuality,
         };
         this.worker!.postMessage(msg);
       });
@@ -352,13 +337,40 @@ export function formatLabelForMime(format: EncodableFormat): string {
   }
 }
 
+const MAX_OUTPUT_STEM_LENGTH = 64;
+
+/**
+ * Sanitizes an arbitrary input filename into `{stem}-4x6.{ext}` by stripping
+ * path prefixes, forbidden/control characters, collapsing consecutive dots,
+ * and trimming leading dots and trailing punctuation.
+ */
 export function buildOutputFilename(
   inputName: string,
   format: EncodableFormat,
 ): string {
   const ext = formatExtensionForMime(format);
-  const dotIndex = inputName.lastIndexOf('.');
-  const base = dotIndex > 0 ? inputName.slice(0, dotIndex) : inputName;
-  const cleanBase = base.trim() || 'photo';
-  return `${cleanBase}-4x6.${ext}`;
+  const basename = inputName.split(/[/\\]/).pop() ?? '';
+  const cleaned = basename.replace(/[\u0000-\u001f\u007f/\\?%*:|"<>]/g, '');
+  const dotIndex = cleaned.lastIndexOf('.');
+  const rawStem =
+    dotIndex === 0
+      ? ''
+      : dotIndex > 0
+        ? cleaned.slice(0, dotIndex)
+        : cleaned;
+
+  let stem = rawStem
+    .trim()
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .replace(/[.\-\s]+$/, '');
+
+  if (stem.length > MAX_OUTPUT_STEM_LENGTH) {
+    stem = stem
+      .slice(0, MAX_OUTPUT_STEM_LENGTH)
+      .replace(/[.\-\s]+$/, '');
+  }
+
+  const finalStem = stem || 'photo';
+  return `${finalStem}-4x6.${ext}`;
 }

@@ -392,6 +392,37 @@ function encodeDisplayP3Heic(ffmpeg, outFile) {
   fs.writeFileSync(outFile, heic);
 }
 
+function encodeNoiseIncompressibleJpeg(ffmpeg, width, height, outFile) {
+  const buf = Buffer.allocUnsafe(width * height * 3);
+  let x = 0x9e3779b9;
+  for (let i = 0; i < buf.length; i += 3) {
+    // xorshift32 yields high-entropy RGB noise across 8x8 DCT blocks
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    buf[i] = x & 0xff;
+    buf[i + 1] = (x >>> 8) & 0xff;
+    buf[i + 2] = (x >>> 16) & 0xff;
+  }
+  const jpg = execFileSync(
+    ffmpeg,
+    [
+      '-y',
+      '-f', 'rawvideo',
+      '-pix_fmt', 'rgb24',
+      '-s', `${width}x${height}`,
+      '-i', 'pipe:0',
+      '-frames:v', '1',
+      '-c:v', 'mjpeg',
+      '-q:v', '1',
+      '-f', 'image2',
+      'pipe:1',
+    ],
+    { input: buf, maxBuffer: 60 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  fs.writeFileSync(outFile, jpg);
+}
+
 export async function ensureFixtures({ force = false } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
   const ffmpeg = resolveFfmpegPath();
@@ -427,6 +458,11 @@ export async function ensureFixtures({ force = false } = {}) {
   const p3HeicPath = path.join(outDir, 'p3-sdr.heic');
   if (force || !fs.existsSync(p3HeicPath)) {
     encodeDisplayP3Heic(ffmpeg, p3HeicPath);
+  }
+
+  const noiseJpgPath = path.join(outDir, 'noise-incompressible.jpg');
+  if (force || !fs.existsSync(noiseJpgPath)) {
+    encodeNoiseIncompressibleJpeg(ffmpeg, 3000, 4500, noiseJpgPath);
   }
 }
 

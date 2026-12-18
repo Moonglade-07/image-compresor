@@ -1,6 +1,7 @@
 import type { CropRect } from '../lib/crop';
 import {
   EncodeCancelledError,
+  drawCropToCanvasContext,
   runEncodeSearch,
   type CreateSurfaceFn,
 } from '../lib/encodeCore';
@@ -41,30 +42,16 @@ export function createOffscreenSurfaceFactory(
       throw new Error('Could not initialize 2D OffscreenCanvas context.');
     }
 
-    if (format === 'image/jpeg') {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
-    } else {
-      ctx.clearRect(0, 0, width, height);
-    }
-
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(
-      bitmap,
-      crop.x,
-      crop.y,
-      crop.width,
-      crop.height,
-      0,
-      0,
-      width,
-      height,
-    );
+    drawCropToCanvasContext(ctx, bitmap, width, height, crop, format);
 
     return {
-      encode: (quality: number) =>
-        canvas.convertToBlob({ type: format, quality }),
+      encode: async (quality: number) => {
+        const blob = await canvas.convertToBlob({ type: format, quality });
+        if (!blob || blob.size === 0) {
+          throw new Error('Failed to encode image on canvas.');
+        }
+        return blob;
+      },
       dispose: () => {
         canvas.width = 0;
         canvas.height = 0;
@@ -110,6 +97,8 @@ export async function processEncodeWorkerMessage(
         format: request.format,
         mode: request.mode,
         quality: request.quality,
+        fitDimensions: request.fitDimensions,
+        maxAllowedQuality: request.maxAllowedQuality,
       },
       surfaceFactoryForBitmap(state.sourceBitmap),
       isCancelled,
@@ -128,6 +117,7 @@ export async function processEncodeWorkerMessage(
       height: result.height,
       quality: result.quality,
       twoMbQuality: result.twoMbQuality,
+      maxAllowedQuality: result.maxAllowedQuality,
       fitsAtMaxQuality: result.fitsAtMaxQuality,
       wasResizedToFit: result.wasResizedToFit,
     };

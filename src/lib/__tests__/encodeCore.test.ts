@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { buildOutputFilename } from '../encode';
 import {
   EncodeCancelledError,
   TARGET_MAX_BYTES,
@@ -128,5 +129,155 @@ describe('runEncodeSearch', () => {
         () => cancelled,
       ),
     ).rejects.toBeInstanceOf(EncodeCancelledError);
+  });
+
+  it('preserves stepped-down fitDimensions in manual mode and never returns >= 2,000,000 bytes', async () => {
+    const manualDims: Array<[number, number]> = [];
+    const createSurface: CreateSurfaceFn = (w, h) => {
+      manualDims.push([w, h]);
+      return {
+        encode: async (q) => {
+          // Only stepped-down 2400x3600 (from 3000x4500) fits under 2 MB up to q=0.72
+          const area = w * h;
+          const size = Math.round(area * (0.1 + q * 0.17));
+          return makeMockBlob(size);
+        },
+        dispose: () => undefined,
+      };
+    };
+
+    const autoResult = await runEncodeSearch(
+      {
+        crop: { x: 0, y: 0, width: 3000, height: 4500 },
+        format: 'image/jpeg',
+        mode: 'auto',
+        quality: 1,
+      },
+      createSurface,
+      () => false,
+    );
+
+    expect(autoResult.wasResizedToFit).toBe(true);
+    expect(autoResult.width).toBeLessThan(3000);
+    expect(autoResult.blob.size).toBeLessThan(TARGET_MAX_BYTES);
+
+    manualDims.length = 0;
+
+    // Requesting quality above twoMbQuality is clamped to capQuality at the fitted dimensions
+    const manualCapped = await runEncodeSearch(
+      {
+        crop: { x: 0, y: 0, width: 3000, height: 4500 },
+        format: 'image/jpeg',
+        mode: 'manual',
+        quality: 1,
+        fitDimensions: { width: autoResult.width, height: autoResult.height },
+        maxAllowedQuality: autoResult.twoMbQuality,
+      },
+      createSurface,
+      () => false,
+    );
+
+    expect(manualDims).toEqual([[autoResult.width, autoResult.height]]);
+    expect(manualCapped.wasResizedToFit).toBe(true);
+    expect(manualCapped.quality).toBe(autoResult.twoMbQuality);
+    expect(manualCapped.blob.size).toBeLessThan(TARGET_MAX_BYTES);
+
+    // Lowering quality keeps stepped-down dimensions instead of reverting to 3000x4500
+    const manualSmaller = await runEncodeSearch(
+      {
+        crop: { x: 0, y: 0, width: 3000, height: 4500 },
+        format: 'image/jpeg',
+        mode: 'manual',
+        quality: 0.45,
+        fitDimensions: { width: autoResult.width, height: autoResult.height },
+        maxAllowedQuality: autoResult.twoMbQuality,
+      },
+      createSurface,
+      () => false,
+    );
+
+    expect(manualSmaller.width).toBe(autoResult.width);
+    expect(manualSmaller.height).toBe(autoResult.height);
+    expect(manualSmaller.quality).toBe(0.45);
+    expect(manualSmaller.blob.size).toBeLessThan(TARGET_MAX_BYTES);
+  });
+
+  it('enforces hard < 2 MB safety invariant in manual mode even without precomputed fitDimensions or when a sample spikes', async () => {
+    const createSurface: CreateSurfaceFn = (w, h) => ({
+      encode: async (q) => {
+        const size = Math.round(w * h * (0.05 + q * 0.35));
+        return makeMockBlob(size);
+      },
+      dispose: () => undefined,
+    });
+
+    // Without fitDimensions, manual mode discovers cap first and caps quality < 2 MB
+    const discovered = await runEncodeSearch(
+      {
+        crop: { x: 0, y: 0, width: 2400, height: 3600 },
+        format: 'image/jpeg',
+        mode: 'manual',
+        quality: 0.99,
+      },
+      createSurface,
+      () => false,
+    );
+
+    expect(discovered.blob.size).toBeLessThan(TARGET_MAX_BYTES);
+    expect(discovered.quality).toBeLessThanOrEqual(discovered.twoMbQuality);
+
+    // Even if maxAllowedQuality was passed optimistically high, manual mode steps quality down
+    const spiked = await runEncodeSearch(
+      {
+        crop: { x: 0, y: 0, width: 2400, height: 3600 },
+        format: 'image/jpeg',
+        mode: 'manual',
+        quality: 0.9,
+        fitDimensions: { width: 2400, height: 3600 },
+        maxAllowedQuality: 1,
+      },
+      createSurface,
+      () => false,
+    );
+
+    expect(spiked.blob.size).toBeLessThan(TARGET_MAX_BYTES);
+    expect(spiked.quality).toBeLessThan(0.9);
+    expect(spiked.twoMbQuality).toBe(spiked.quality);
+  });
+});
+
+describe('buildOutputFilename', () => {
+  it('sanitizes paths, forbidden characters, multiple dots, dotfiles, trailing punctuation, and length', () => {
+    expect(buildOutputFilename('vacation.jpg', 'image/jpeg')).toBe(
+      'vacation-4x6.jpg',
+    );
+    expect(buildOutputFilename('a.b.c.jpg', 'image/webp')).toBe(
+      'a.b.c-4x6.webp',
+    );
+    expect(buildOutputFilename('photofile', 'image/avif')).toBe(
+      'photofile-4x6.avif',
+    );
+    expect(buildOutputFilename('.hidden', 'image/jpeg')).toBe('photo-4x6.jpg');
+    expect(buildOutputFilename('.jpg', 'image/jpeg')).toBe('photo-4x6.jpg');
+    expect(buildOutputFilename('.gitignore', 'image/jpeg')).toBe('photo-4x6.jpg');
+    expect(buildOutputFilename('.hidden.jpg', 'image/jpeg')).toBe('hidden-4x6.jpg');
+    expect(
+      buildOutputFilename('my..bad name (v1).photo.png', 'image/jpeg'),
+    ).toBe('my.bad name (v1).photo-4x6.jpg');
+    expect(buildOutputFilename('...', 'image/jpeg')).toBe('photo-4x6.jpg');
+    expect(buildOutputFilename('///', 'image/jpeg')).toBe('photo-4x6.jpg');
+    expect(
+      buildOutputFilename('C:\\Users\\Alice\\summer:trip?.png', 'image/jpeg'),
+    ).toBe('summertrip-4x6.jpg');
+    expect(
+      buildOutputFilename('/tmp/dir/\x00bad*name|<1>.heic', 'image/webp'),
+    ).toBe('badname1-4x6.webp');
+    expect(buildOutputFilename('my-photo--- .jpg', 'image/jpeg')).toBe(
+      'my-photo-4x6.jpg',
+    );
+
+    const longStem = 'a'.repeat(80);
+    const longOut = buildOutputFilename(`${longStem}.jpg`, 'image/jpeg');
+    expect(longOut).toBe(`${'a'.repeat(64)}-4x6.jpg`);
   });
 });

@@ -115,4 +115,50 @@ describe('processEncodeWorkerMessage (worker contract)', () => {
       id: 'job-missing',
     });
   });
+
+  it('forwards fitDimensions and maxAllowedQuality for manual encodes', async () => {
+    const state = createEncodeWorkerState();
+    const bitmap = { width: 2400, height: 3600, close: vi.fn() } as unknown as ImageBitmap;
+    await processEncodeWorkerMessage(
+      { type: 'set-source', sourceId: 's1', bitmap },
+      state,
+    );
+
+    const seenDims: Array<[number, number, number]> = [];
+    const surfaceFactory = (): CreateSurfaceFn => (w, h) => ({
+      encode: async (q) => {
+        seenDims.push([w, h, q]);
+        return new Blob([new Uint8Array(500_000)], { type: 'image/jpeg' });
+      },
+      dispose: () => undefined,
+    });
+
+    const res = await processEncodeWorkerMessage(
+      {
+        type: 'encode',
+        id: 'job-manual',
+        sourceId: 's1',
+        crop: { x: 0, y: 0, width: 2400, height: 3600 },
+        format: 'image/jpeg',
+        mode: 'manual',
+        quality: 0.95,
+        fitDimensions: { width: 1600, height: 2400 },
+        maxAllowedQuality: 0.72,
+      },
+      state,
+      surfaceFactory,
+    );
+
+    expect(seenDims).toEqual([[1600, 2400, 0.72]]);
+    expect(res).toMatchObject({
+      type: 'encode-result',
+      id: 'job-manual',
+      width: 1600,
+      height: 2400,
+      quality: 0.72,
+      twoMbQuality: 0.72,
+      maxAllowedQuality: 0.72,
+      wasResizedToFit: true,
+    });
+  });
 });
