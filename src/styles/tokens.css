@@ -1,0 +1,68 @@
+:root {
+  /* Palette: warm archival paper, charcoal ink, single muted terracotta accent */
+  --color-bg: #f7f4ee;
+  --color-surface: #fbf9f5;
+  --color-surface-hover: #f3efe7;
+  --color-ink: #181715;
+  --color-ink-muted: #57534c;
+  --color-ink-subtle: #6b665e;
+
+  /* One muted accent (no purple, no gradients) */
+  --color-accent: #944a34;
+  --color-accent-hover: #7c3c29;
+  --color-accent-surface: #f2e8e2;
+
+  /* Semantic error state */
+  --color-error: #8f3426;
+  --color-error-surface: #f6ebe8;
+  --color-error-border: #d9b8b1;
+
+  /* Hairline borders */
+  --color-border: #dcd6ca;
+  --color-border-strong: #bdb4a4;
+  --color-border-accent: #944a34;
+
+  /* Self-hosted typography via @fontsource-variable */
+  --font-serif: 'Fraunces Variable', Georgia, 'Times New Roman', serif;
+  --font-sans: 'Inter Tight Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  /* Fluid typographic scale (tested down to 360px) */
+  --text-headline: clamp(1.875rem, 4.2vw, 2.625rem);
+  --text-lead: clamp(0.95rem, 1.8vw, 1.0625rem);
+  --text-dropzone: clamp(1.0625rem, 2.2vw, 1.25rem);
+  --text-meta: 0.875rem;
+  --text-caption: 0.8125rem;
+
+  /* Line height & tracking */
+  --leading-display: 1.08;
+  --leading-snug: 1.35;
+  --leading-body: 1.55;
+  --tracking-display: -0.025em;
+  --tracking-body: -0.005em;
+  --tracking-meta: 0.01em;
+
+  /* Spacing scale */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+
+  /* Layout & geometry */
+  --container-max-width: 42rem;
+  --page-padding-x: clamp(1.25rem, 5vw, 3rem);
+  --page-padding-y: clamp(2rem, 7vh, 5rem);
+  --dropzone-min-height: clamp(15.5rem, 42vh, 22rem);
+  --border-hairline: 1px;
+  --radius-sm: 4px;
+  --radius-md: 10px;
+
+  /* Accessibility & motion */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 3px;
+  --transition-fast: 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}

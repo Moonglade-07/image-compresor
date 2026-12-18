@@ -1,0 +1,101 @@
+.dropzone {
+  position: relative;
+  width: 100%;
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.dropzone:hover {
+  border-color: var(--color-border-strong);
+  background-color: var(--color-surface-hover);
+}
+
+.dropzone[data-dragging='true'] {
+  border-color: var(--color-border-accent);
+  border-style: dashed;
+  background-color: var(--color-accent-surface);
+}
+
+.dropzone__trigger {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: var(--dropzone-min-height);
+  padding: var(--space-8) var(--space-6);
+  background-color: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  text-align: center;
+}
+
+.dropzone__trigger:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-accent);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.dropzone__trigger:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
+.dropzone__icon {
+  display: block;
+  width: 2.5rem;
+  height: 2.5rem;
+  margin-bottom: var(--space-2);
+  color: var(--color-ink-muted);
+  pointer-events: none;
+  transition:
+    color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.dropzone:hover .dropzone__icon,
+.dropzone__trigger:focus-visible .dropzone__icon,
+.dropzone[data-dragging='true'] .dropzone__icon {
+  color: var(--color-accent);
+}
+
+.dropzone[data-dragging='true'] .dropzone__icon {
+  transform: translateY(-2px);
+}
+
+.dropzone__label {
+  font-size: var(--text-dropzone);
+  font-weight: 500;
+  line-height: var(--leading-snug);
+  color: var(--color-ink);
+  pointer-events: none;
+}
+
+.dropzone__cta {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  text-decoration-color: var(--color-border-strong);
+  transition:
+    color var(--transition-fast),
+    text-decoration-color var(--transition-fast);
+}
+
+.dropzone:hover .dropzone__cta,
+.dropzone__trigger:focus-visible .dropzone__cta,
+.dropzone[data-dragging='true'] .dropzone__cta {
+  color: var(--color-accent-hover);
+  text-decoration-color: var(--color-accent);
+}
+
+@media (max-width: 420px) {
+  .dropzone__trigger {
+    padding: var(--space-6) var(--space-4);
+  }
+}
