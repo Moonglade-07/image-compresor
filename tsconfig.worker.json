@@ -22,6 +22,8 @@
     "src/workers",
     "src/lib/workerTypes.ts",
     "src/lib/decodeTypes.ts",
+    "src/lib/crop.ts",
+    "src/lib/encodeCore.ts",
     "src/lib/isobmff.ts",
     "src/lib/libheif-bundle.d.ts"
   ]

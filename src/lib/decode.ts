@@ -12,6 +12,7 @@ import {
   type ImageDimensions,
 } from './decodeTypes';
 import { decodeHeic, type DecodeHeicOptions } from './heic';
+import { parseHeicMetadata } from './isobmff';
 
 export {
   CorruptImageError,
@@ -804,6 +805,252 @@ async function decodeSvg(
   }
 }
 
+function parseTiffOrientation(
+  bytes: Uint8Array,
+  tiffStart: number,
+  tiffEnd: number,
+): number {
+  if (tiffStart + 8 > tiffEnd) {
+    return 1;
+  }
+  const byteOrder = readAscii(bytes, tiffStart, 2);
+  const littleEndian = byteOrder === 'II';
+  if (!littleEndian && byteOrder !== 'MM') {
+    return 1;
+  }
+  const readU16 = (off: number) =>
+    littleEndian ? readUint16LE(bytes, off) : readUint16BE(bytes, off);
+  const readU32 = (off: number) =>
+    littleEndian ? readUint32LE(bytes, off) : readUint32BE(bytes, off);
+
+  if (readU16(tiffStart + 2) !== 42) {
+    return 1;
+  }
+  const ifd0Offset = readU32(tiffStart + 4);
+  const ifd0Start = tiffStart + ifd0Offset;
+  if (ifd0Start + 2 > tiffEnd) {
+    return 1;
+  }
+  const entryCount = readU16(ifd0Start);
+  for (let i = 0; i < entryCount; i += 1) {
+    const entry = ifd0Start + 2 + i * 12;
+    if (entry + 12 > tiffEnd) {
+      break;
+    }
+    if (readU16(entry) === 0x0112 && readU16(entry + 2) === 3) {
+      const value = readU16(entry + 8);
+      return value >= 1 && value <= 8 ? value : 1;
+    }
+  }
+  return 1;
+}
+
+function readJpegPostRotationDimensions(
+  bytes: Uint8Array,
+): ImageDimensions | null {
+  if (bytes.length < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return null;
+  }
+  let offset = 2;
+  let orientation = 1;
+  let rawWidth = 0;
+  let rawHeight = 0;
+
+  while (offset + 1 < bytes.length) {
+    if (bytes[offset] !== 0xff) break;
+    while (offset < bytes.length && bytes[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset];
+    offset += 1;
+
+    if (
+      marker === 0x00 ||
+      (marker >= 0xd0 && marker <= 0xd7) ||
+      marker === 0x01
+    ) {
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) {
+      break;
+    }
+    if (offset + 2 > bytes.length) {
+      break;
+    }
+    const segLen = readUint16BE(bytes, offset);
+    if (segLen < 2 || offset + segLen > bytes.length) {
+      break;
+    }
+
+    if (
+      marker === 0xe1 &&
+      segLen >= 16 &&
+      readAscii(bytes, offset + 2, 6) === 'Exif\0\0'
+    ) {
+      orientation = parseTiffOrientation(
+        bytes,
+        offset + 8,
+        offset + segLen,
+      );
+    }
+
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && segLen >= 7) {
+      rawHeight = readUint16BE(bytes, offset + 3);
+      rawWidth = readUint16BE(bytes, offset + 5);
+      if (rawWidth > 0 && rawHeight > 0) {
+        break;
+      }
+    }
+
+    offset += segLen;
+  }
+
+  if (rawWidth <= 0 || rawHeight <= 0) {
+    return null;
+  }
+  const swaps = orientation >= 5 && orientation <= 8;
+  return {
+    width: swaps ? rawHeight : rawWidth,
+    height: swaps ? rawWidth : rawHeight,
+  };
+}
+
+function readWebpPostRotationDimensions(
+  bytes: Uint8Array,
+): ImageDimensions | null {
+  if (bytes.length < 24) {
+    return null;
+  }
+  let rawWidth = 0;
+  let rawHeight = 0;
+  let orientation = 1;
+  let pos = 12;
+
+  while (pos + 8 <= bytes.length) {
+    const tag = readAscii(bytes, pos, 4);
+    const chunkSize = readUint32LE(bytes, pos + 4);
+    const dataStart = pos + 8;
+    const chunkEnd = Math.min(bytes.length, dataStart + chunkSize);
+
+    if (tag === 'VP8X' && dataStart + 10 <= chunkEnd) {
+      rawWidth =
+        1 +
+        (bytes[dataStart + 4] |
+          (bytes[dataStart + 5] << 8) |
+          (bytes[dataStart + 6] << 16));
+      rawHeight =
+        1 +
+        (bytes[dataStart + 7] |
+          (bytes[dataStart + 8] << 8) |
+          (bytes[dataStart + 9] << 16));
+    } else if (tag === 'VP8L' && dataStart + 5 <= chunkEnd && rawWidth === 0) {
+      const b0 = bytes[dataStart + 1];
+      const b1 = bytes[dataStart + 2];
+      const b2 = bytes[dataStart + 3];
+      const b3 = bytes[dataStart + 4];
+      rawWidth = 1 + (b0 | ((b1 & 0x3f) << 8));
+      rawHeight =
+        1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+    } else if (tag === 'VP8 ' && dataStart + 10 <= chunkEnd && rawWidth === 0) {
+      if (
+        bytes[dataStart + 3] === 0x9d &&
+        bytes[dataStart + 4] === 0x01 &&
+        bytes[dataStart + 5] === 0x2a
+      ) {
+        rawWidth = readUint16LE(bytes, dataStart + 6) & 0x3fff;
+        rawHeight = readUint16LE(bytes, dataStart + 8) & 0x3fff;
+      }
+    } else if (tag === 'EXIF' && dataStart + 8 <= chunkEnd) {
+      const hasExifPrefix = readAscii(bytes, dataStart, 6) === 'Exif\0\0';
+      orientation = parseTiffOrientation(
+        bytes,
+        hasExifPrefix ? dataStart + 6 : dataStart,
+        chunkEnd,
+      );
+    }
+
+    pos = dataStart + chunkSize + (chunkSize & 1);
+  }
+
+  if (rawWidth <= 0 || rawHeight <= 0) {
+    return null;
+  }
+  const swaps = orientation >= 5 && orientation <= 8;
+  return {
+    width: swaps ? rawHeight : rawWidth,
+    height: swaps ? rawWidth : rawHeight,
+  };
+}
+
+/**
+ * Reads post-orientation dimensions from container headers before bitmap decoding.
+ */
+export function readRasterHeaderDimensions(
+  format: Exclude<DetectedImageFormat, 'svg' | 'heic'>,
+  bytes: Uint8Array,
+): ImageDimensions | null {
+  switch (format) {
+    case 'jpeg':
+      return readJpegPostRotationDimensions(bytes);
+    case 'png': {
+      if (bytes.length < 24) return null;
+      const w = readUint32BE(bytes, 16);
+      const h = readUint32BE(bytes, 20);
+      if (w <= 0 || h <= 0) return null;
+      let orientation = 1;
+      let offset = 8;
+      while (offset + 12 <= bytes.length) {
+        const len = readUint32BE(bytes, offset);
+        const type = readAscii(bytes, offset + 4, 4);
+        if (offset + 12 + len > bytes.length) break;
+        if (type === 'eXIf') {
+          orientation = parseTiffOrientation(
+            bytes,
+            offset + 8,
+            offset + 8 + len,
+          );
+          break;
+        }
+        offset += 12 + len;
+        if (type === 'IEND') break;
+      }
+      const swaps = orientation >= 5 && orientation <= 8;
+      return { width: swaps ? h : w, height: swaps ? w : h };
+    }
+    case 'gif': {
+      if (bytes.length < 10) return null;
+      const w = readUint16LE(bytes, 6);
+      const h = readUint16LE(bytes, 8);
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+    case 'webp':
+      return readWebpPostRotationDimensions(bytes);
+    case 'bmp': {
+      if (bytes.length < 26) return null;
+      const w = readUint32LE(bytes, 18) | 0;
+      const h = Math.abs(readUint32LE(bytes, 22) | 0);
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+    case 'avif': {
+      const meta = parseHeicMetadata(bytes);
+      if (!meta.codedWidth || !meta.codedHeight) return null;
+      const swaps = meta.rotationCCW === 90 || meta.rotationCCW === 270;
+      return {
+        width: swaps ? meta.codedHeight : meta.codedWidth,
+        height: swaps ? meta.codedWidth : meta.codedHeight,
+      };
+    }
+    case 'ico':
+      return null;
+  }
+}
+
 async function decodeRaster(
   file: Blob,
   format: Exclude<DetectedImageFormat, 'svg' | 'heic'>,
@@ -815,7 +1062,46 @@ async function decodeRaster(
   }
   validateRasterContainer(format, bytes);
 
-  // Decode with 'from-image' once so rawBitmap is post-rotation before any resize.
+  const headerDims = readRasterHeaderDimensions(format, bytes);
+
+  // Resize during decode when header dimensions exceed SAFE_CANVAS_MAX_PIXELS so
+  // oversized full-size bitmaps are never allocated on constrained devices.
+  if (headerDims && headerDims.width * headerDims.height > SAFE_CANVAS_MAX_PIXELS) {
+    const scaled = computeScaledDimensions(headerDims.width, headerDims.height);
+    let directBitmap: ImageBitmap | null = null;
+    try {
+      directBitmap = await createImageBitmap(file, {
+        imageOrientation: 'from-image',
+        resizeWidth: scaled.width,
+        resizeHeight: scaled.height,
+        resizeQuality: 'high',
+      });
+    } catch (error) {
+      throw new CorruptImageError(undefined, { cause: error });
+    }
+
+    if (signal?.aborted) {
+      directBitmap.close?.();
+      throw new DecodeAbortedError();
+    }
+
+    if (
+      directBitmap.width === scaled.width &&
+      directBitmap.height === scaled.height
+    ) {
+      return {
+        bitmap: directBitmap,
+        width: directBitmap.width,
+        height: directBitmap.height,
+        wasDownscaled: true,
+        originalSize: headerDims,
+      };
+    }
+
+    // Fallback if a browser applied orientation after resize
+    directBitmap.close?.();
+  }
+
   let rawBitmap: ImageBitmap;
   try {
     rawBitmap = await createImageBitmap(file, {
@@ -835,7 +1121,7 @@ async function decodeRaster(
     throw new CorruptImageError();
   }
 
-  const originalSize: ImageDimensions = {
+  const originalSize: ImageDimensions = headerDims ?? {
     width: rawBitmap.width,
     height: rawBitmap.height,
   };
@@ -851,8 +1137,6 @@ async function decodeRaster(
     };
   }
 
-  // Resize directly from the already-oriented ImageBitmap so orientation is never
-  // applied twice or dropped by imageOrientation: 'none'.
   try {
     const downscaledBitmap = await createImageBitmap(rawBitmap, {
       resizeWidth: scaled.width,
@@ -888,7 +1172,7 @@ export async function decodeImage(
   file: Blob,
   options: DecodeImageOptions = {},
 ): Promise<DecodedImage> {
-  const { signal, spawnWorker } = options;
+  const { signal, spawnWorker, timeoutMs } = options;
 
   if (signal?.aborted) {
     throw new DecodeAbortedError();
@@ -911,7 +1195,7 @@ export async function decodeImage(
   }
 
   if (format === 'heic') {
-    return decodeHeic(file, { signal, spawnWorker });
+    return decodeHeic(file, { signal, spawnWorker, timeoutMs });
   }
 
   if (format === 'svg') {

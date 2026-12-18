@@ -64,12 +64,16 @@ export function EmptyState({ onDecoded }: EmptyStateProps) {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
-      activeBitmapRef.current = decoded.bitmap;
-      if (typeof window !== 'undefined') {
-        (window as DebugWindow).__lastDecodedImage = decoded;
+      if (onDecoded) {
+        setFeedback(null);
+        onDecoded(file, decoded);
+      } else {
+        activeBitmapRef.current = decoded.bitmap;
+        if (typeof window !== 'undefined') {
+          (window as DebugWindow).__lastDecodedImage = decoded;
+        }
+        setFeedback({ kind: 'decoded', fileName: file.name, decoded });
       }
-      setFeedback({ kind: 'decoded', fileName: file.name, decoded });
-      onDecoded?.(file, decoded);
     } catch (error) {
       if (
         error instanceof DecodeAbortedError ||

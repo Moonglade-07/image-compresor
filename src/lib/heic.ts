@@ -2,30 +2,108 @@ import {
   CorruptImageError,
   DecodeAbortedError,
   NotAnImageError,
+  SAFE_CANVAS_MAX_PIXELS,
   computeScaledDimensions,
   type DecodedImage,
+  type ImageDimensions,
 } from './decodeTypes';
 import { parseHeicMetadata, type HeicPrimaryMetadata } from './isobmff';
 import type { HeicWorkerRequest, HeicWorkerResponse } from './workerTypes';
 
+export const HEIC_WORKER_TIMEOUT_MS = 60_000;
+
 export interface DecodeHeicOptions {
   signal?: AbortSignal;
   spawnWorker?: () => Worker;
+  timeoutMs?: number;
 }
 
 let workerRequestCounter = 0;
+let prefetchAttempted = false;
+let prewarmedWorker: Worker | null = null;
+
+function defaultSpawnHeicWorker(): Worker {
+  return new Worker(new URL('../workers/heic.worker.ts', import.meta.url), {
+    type: 'module',
+  });
+}
+
+/**
+ * Starts fetching the lazy HEIC worker & libheif chunk in the background without
+ * blocking UI interaction. Safe to call repeatedly.
+ */
+export function prefetchHeicDecoder(): void {
+  if (prefetchAttempted || typeof Worker === 'undefined') {
+    return;
+  }
+  prefetchAttempted = true;
+  try {
+    const worker = defaultSpawnHeicWorker();
+    prewarmedWorker = worker;
+    const handlePreloaded = (event: MessageEvent<HeicWorkerResponse>) => {
+      if (event.data?.type === 'heic-preloaded') {
+        worker.removeEventListener('message', handlePreloaded);
+        if (prewarmedWorker === worker) {
+          prewarmedWorker = null;
+          worker.terminate();
+        }
+      }
+    };
+    const handleError = () => {
+      worker.removeEventListener('message', handlePreloaded);
+      if (prewarmedWorker === worker) {
+        prewarmedWorker = null;
+      }
+      worker.terminate();
+    };
+    worker.addEventListener('message', handlePreloaded);
+    worker.addEventListener('error', handleError, { once: true });
+    worker.postMessage({ type: 'preload-heic' } satisfies HeicWorkerRequest);
+  } catch {
+    // Non-fatal prefetch error
+  }
+}
+
+function takeHeicWorker(spawnWorker?: () => Worker): Worker {
+  if (spawnWorker) {
+    return spawnWorker();
+  }
+  if (prewarmedWorker) {
+    const w = prewarmedWorker;
+    prewarmedWorker = null;
+    return w;
+  }
+  return defaultSpawnHeicWorker();
+}
+
+function getExpectedUprightDimensions(
+  meta: HeicPrimaryMetadata,
+): ImageDimensions | null {
+  if (!meta.codedWidth || !meta.codedHeight) {
+    return null;
+  }
+  const swaps = meta.rotationCCW === 90 || meta.rotationCCW === 270;
+  return {
+    width: swaps ? meta.codedHeight : meta.codedWidth,
+    height: swaps ? meta.codedWidth : meta.codedHeight,
+  };
+}
 
 function isNativeBitmapUpright(
   bitmap: ImageBitmap,
-  meta: HeicPrimaryMetadata,
+  expected: ImageDimensions | null,
+  expectedTarget?: ImageDimensions,
 ): boolean {
-  if (!meta.codedWidth || !meta.codedHeight) {
+  if (expectedTarget) {
+    return (
+      bitmap.width === expectedTarget.width &&
+      bitmap.height === expectedTarget.height
+    );
+  }
+  if (!expected) {
     return true;
   }
-  const swaps = meta.rotationCCW === 90 || meta.rotationCCW === 270;
-  const expectedWidth = swaps ? meta.codedHeight : meta.codedWidth;
-  const expectedHeight = swaps ? meta.codedWidth : meta.codedHeight;
-  return bitmap.width === expectedWidth && bitmap.height === expectedHeight;
+  return bitmap.width === expected.width && bitmap.height === expected.height;
 }
 
 async function tryDecodeHeicNatively(
@@ -35,6 +113,44 @@ async function tryDecodeHeicNatively(
 ): Promise<DecodedImage | null> {
   if (typeof createImageBitmap !== 'function') {
     return null;
+  }
+
+  const expectedOriginal = getExpectedUprightDimensions(meta);
+  const preScaled = expectedOriginal
+    ? computeScaledDimensions(expectedOriginal.width, expectedOriginal.height)
+    : null;
+
+  // Resize directly during decode when header already exceeds SAFE_CANVAS_MAX_PIXELS
+  if (preScaled && preScaled.wasDownscaled && expectedOriginal) {
+    let directBitmap: ImageBitmap | null = null;
+    try {
+      directBitmap = await createImageBitmap(file, {
+        imageOrientation: 'from-image',
+        resizeWidth: preScaled.width,
+        resizeHeight: preScaled.height,
+        resizeQuality: 'high',
+      });
+    } catch {
+      directBitmap = null;
+    }
+
+    if (signal?.aborted) {
+      directBitmap?.close?.();
+      throw new DecodeAbortedError();
+    }
+
+    if (directBitmap) {
+      if (isNativeBitmapUpright(directBitmap, expectedOriginal, preScaled)) {
+        return {
+          bitmap: directBitmap,
+          width: directBitmap.width,
+          height: directBitmap.height,
+          wasDownscaled: true,
+          originalSize: expectedOriginal,
+        };
+      }
+      directBitmap.close?.();
+    }
   }
 
   let nativeBitmap: ImageBitmap;
@@ -56,7 +172,7 @@ async function tryDecodeHeicNatively(
     return null;
   }
 
-  if (!isNativeBitmapUpright(nativeBitmap, meta)) {
+  if (!isNativeBitmapUpright(nativeBitmap, expectedOriginal)) {
     nativeBitmap.close?.();
     return null;
   }
@@ -107,16 +223,11 @@ async function tryDecodeHeicNatively(
   }
 }
 
-function defaultSpawnHeicWorker(): Worker {
-  return new Worker(new URL('../workers/heic.worker.ts', import.meta.url), {
-    type: 'module',
-  });
-}
-
 async function decodeHeicInWorker(
   file: Blob,
   signal?: AbortSignal,
   spawnWorker?: () => Worker,
+  timeoutMs: number = HEIC_WORKER_TIMEOUT_MS,
 ): Promise<DecodedImage> {
   if (signal?.aborted) {
     throw new DecodeAbortedError();
@@ -133,19 +244,31 @@ async function decodeHeicInWorker(
     throw new DecodeAbortedError();
   }
 
-  const worker = (spawnWorker ?? defaultSpawnHeicWorker)();
+  const worker = takeHeicWorker(spawnWorker);
   const requestId = `heic-${++workerRequestCounter}`;
 
   return new Promise<DecodedImage>((resolve, reject) => {
     let settled = false;
 
     const cleanup = () => {
+      clearTimeout(timeoutId);
       signal?.removeEventListener('abort', handleAbort);
       worker.removeEventListener('message', handleMessage);
       worker.removeEventListener('error', handleError);
       worker.removeEventListener('messageerror', handleMessageError);
       worker.terminate();
     };
+
+    const timeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new CorruptImageError(
+          'Decoding this HEIC photo took too long and timed out. Please retry.',
+        ),
+      );
+    }, timeoutMs);
 
     const handleAbort = () => {
       if (settled) return;
@@ -156,7 +279,7 @@ async function decodeHeicInWorker(
 
     const handleMessage = (event: MessageEvent<HeicWorkerResponse>) => {
       const data = event.data;
-      if (!data || data.id !== requestId) {
+      if (!data || data.type === 'heic-preloaded' || data.id !== requestId) {
         return;
       }
       if (settled) {
@@ -222,13 +345,13 @@ async function decodeHeicInWorker(
 /**
  * Decodes a HEIC/HEIF file: tries the browser's native createImageBitmap path first
  * (e.g. Safari) with upright verification, falling back to lazy-loaded libheif-js
- * inside a dedicated Web Worker.
+ * inside a dedicated Web Worker with a 60s watchdog timeout.
  */
 export async function decodeHeic(
   file: Blob,
   options: DecodeHeicOptions = {},
 ): Promise<DecodedImage> {
-  const { signal, spawnWorker } = options;
+  const { signal, spawnWorker, timeoutMs } = options;
   if (signal?.aborted) {
     throw new DecodeAbortedError();
   }
@@ -248,5 +371,7 @@ export async function decodeHeic(
     return nativeResult;
   }
 
-  return decodeHeicInWorker(file, signal, spawnWorker);
+  return decodeHeicInWorker(file, signal, spawnWorker, timeoutMs);
 }
+
+export { SAFE_CANVAS_MAX_PIXELS };

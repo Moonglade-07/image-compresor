@@ -3,18 +3,38 @@ import type { HeicWorkerRequest } from '../lib/workerTypes';
 import { handleHeicWorkerMessage } from './heicWorkerHandler';
 
 let cachedLibheif: LibheifModule | null = null;
+let pendingLibheif: Promise<LibheifModule> | null = null;
 
 async function loadLibheif(): Promise<LibheifModule> {
   if (cachedLibheif) {
     return cachedLibheif;
   }
-  const mod = await import('libheif-js/libheif-wasm/libheif-bundle.mjs');
-  cachedLibheif = mod.default();
-  return cachedLibheif;
+  if (!pendingLibheif) {
+    pendingLibheif = import('libheif-js/libheif-wasm/libheif-bundle.mjs').then(
+      (mod) => {
+        cachedLibheif = mod.default();
+        return cachedLibheif;
+      },
+    );
+  }
+  return pendingLibheif;
 }
 
 self.addEventListener('message', (event: MessageEvent<HeicWorkerRequest>) => {
-  void handleHeicWorkerMessage(event.data, {
+  const request = event.data;
+  if (request.type === 'preload-heic') {
+    void loadLibheif().then(
+      () => {
+        self.postMessage({ type: 'heic-preloaded' });
+      },
+      () => {
+        // Ignore preload failure; actual decode will report errors if needed
+      },
+    );
+    return;
+  }
+
+  void handleHeicWorkerMessage(request, {
     loadLibheif,
     createBitmap: (source, options) => createImageBitmap(source, options),
   }).then((response) => {

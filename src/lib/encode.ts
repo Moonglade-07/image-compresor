@@ -1,0 +1,364 @@
+import type { CropRect } from './crop';
+import {
+  EncodeCancelledError,
+  runEncodeSearch,
+  type CreateSurfaceFn,
+  type EncodeOutput,
+  type EncodeParams,
+} from './encodeCore';
+import type {
+  EncodableFormat,
+  EncodeWorkerRequest,
+  EncodeWorkerResponse,
+} from './workerTypes';
+
+export type { EncodeOutput, EncodeParams };
+export { EncodeCancelledError };
+
+const CANDIDATE_FORMATS: readonly EncodableFormat[] = [
+  'image/jpeg',
+  'image/webp',
+  'image/avif',
+];
+
+let cachedSupportedFormats: EncodableFormat[] | null = null;
+
+async function testCanvasFormatSupport(
+  format: EncodableFormat,
+): Promise<boolean> {
+  try {
+    if (
+      typeof OffscreenCanvas !== 'undefined' &&
+      typeof OffscreenCanvas.prototype.convertToBlob === 'function'
+    ) {
+      const canvas = new OffscreenCanvas(2, 2);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, 2, 2);
+        const blob = await canvas.convertToBlob({ type: format, quality: 0.8 });
+        canvas.width = 0;
+        canvas.height = 0;
+        return blob.type === format && blob.size > 0;
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      canvas.width = 2;
+      canvas.height = 2;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return false;
+      }
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, 2, 2);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((result) => resolve(result), format, 0.8),
+      );
+      canvas.width = 0;
+      canvas.height = 0;
+      return blob !== null && blob.type === format && blob.size > 0;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Feature-detects JPEG, WebP, and AVIF canvas encoding support, returning only
+ * formats that genuinely encode without falling back to PNG.
+ */
+export async function detectSupportedOutputFormats(): Promise<EncodableFormat[]> {
+  if (cachedSupportedFormats) {
+    return cachedSupportedFormats;
+  }
+
+  const results = await Promise.all(
+    CANDIDATE_FORMATS.map(async (fmt) => ({
+      fmt,
+      supported: await testCanvasFormatSupport(fmt),
+    })),
+  );
+
+  const supported = results.filter((r) => r.supported).map((r) => r.fmt);
+  cachedSupportedFormats =
+    supported.length > 0 ? supported : ['image/jpeg'];
+  return cachedSupportedFormats;
+}
+
+function createHtmlCanvasSurfaceFactory(bitmap: ImageBitmap): CreateSurfaceFn {
+  return (
+    width: number,
+    height: number,
+    crop: CropRect,
+    format: EncodableFormat,
+  ) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize 2D canvas context.');
+    }
+
+    if (format === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+    } else {
+      ctx.clearRect(0, 0, width, height);
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(
+      bitmap,
+      crop.x,
+      crop.y,
+      crop.width,
+      crop.height,
+      0,
+      0,
+      width,
+      height,
+    );
+
+    return {
+      encode: (quality: number) =>
+        new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (blob) => {
+              if (!blob) {
+                reject(new Error('Failed to encode image on canvas.'));
+                return;
+              }
+              resolve(blob);
+            },
+            format,
+            quality,
+          );
+        }),
+      dispose: () => {
+        canvas.width = 0;
+        canvas.height = 0;
+      },
+    };
+  };
+}
+
+function supportsWorkerOffscreenEncode(): boolean {
+  return (
+    typeof Worker !== 'undefined' &&
+    typeof OffscreenCanvas !== 'undefined' &&
+    typeof OffscreenCanvas.prototype.convertToBlob === 'function'
+  );
+}
+
+/**
+ * Manages crop encoding in a dedicated OffscreenCanvas Web Worker (with transparent
+ * fallback to main-thread HTMLCanvasElement when OffscreenCanvas/Worker isn't available).
+ */
+export class EncodeSession {
+  private worker: Worker | null = null;
+  private sourceBitmap: ImageBitmap | null = null;
+  private sourceId = 0;
+  private jobCounter = 0;
+  private latestJobId: string | null = null;
+  private pending = new Map<
+    string,
+    {
+      resolve: (value: EncodeOutput) => void;
+      reject: (reason?: unknown) => void;
+    }
+  >();
+  private disposed = false;
+
+  constructor(private readonly spawnWorker?: () => Worker) {
+    if (spawnWorker || supportsWorkerOffscreenEncode()) {
+      this.initWorker();
+    }
+  }
+
+  private initWorker(): void {
+    try {
+      const worker = this.spawnWorker
+        ? this.spawnWorker()
+        : new Worker(new URL('../workers/encode.worker.ts', import.meta.url), {
+            type: 'module',
+          });
+      worker.addEventListener('message', this.handleWorkerMessage);
+      worker.addEventListener('error', this.handleWorkerError);
+      this.worker = worker;
+    } catch {
+      this.worker = null;
+    }
+  }
+
+  private handleWorkerMessage = (
+    event: MessageEvent<EncodeWorkerResponse>,
+  ): void => {
+    const res = event.data;
+    if (!res || !('id' in res)) {
+      return;
+    }
+    const entry = this.pending.get(res.id);
+    if (!entry) {
+      return;
+    }
+    this.pending.delete(res.id);
+
+    if (res.type === 'encode-result') {
+      entry.resolve({
+        blob: res.blob,
+        format: res.format,
+        width: res.width,
+        height: res.height,
+        quality: res.quality,
+        twoMbQuality: res.twoMbQuality,
+        fitsAtMaxQuality: res.fitsAtMaxQuality,
+        wasResizedToFit: res.wasResizedToFit,
+      });
+    } else if (res.type === 'encode-cancelled') {
+      entry.reject(new EncodeCancelledError());
+    } else {
+      entry.reject(new Error(res.message));
+    }
+  };
+
+  private handleWorkerError = (): void => {
+    const pendingEntries = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const entry of pendingEntries) {
+      entry.reject(new Error('Image encoder worker failed.'));
+    }
+  };
+
+  async setSource(bitmap: ImageBitmap): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const nextSourceId = `src-${++this.sourceId}`;
+    this.cancelActiveJob();
+
+    if (this.worker) {
+      const cloned = await createImageBitmap(bitmap);
+      if (this.disposed) {
+        cloned.close?.();
+        return;
+      }
+      const msg: EncodeWorkerRequest = {
+        type: 'set-source',
+        sourceId: nextSourceId,
+        bitmap: cloned,
+      };
+      this.worker.postMessage(msg, [cloned]);
+    } else {
+      this.sourceBitmap = bitmap;
+    }
+  }
+
+  cancelActiveJob(): void {
+    const prevId = this.latestJobId;
+    if (!prevId) {
+      return;
+    }
+    this.latestJobId = null;
+
+    if (this.worker) {
+      const msg: EncodeWorkerRequest = { type: 'cancel', id: prevId };
+      this.worker.postMessage(msg);
+    }
+
+    const entry = this.pending.get(prevId);
+    if (entry) {
+      this.pending.delete(prevId);
+      entry.reject(new EncodeCancelledError());
+    }
+  }
+
+  async encode(params: EncodeParams): Promise<EncodeOutput> {
+    if (this.disposed) {
+      throw new EncodeCancelledError();
+    }
+
+    this.cancelActiveJob();
+    const jobId = `job-${++this.jobCounter}`;
+    this.latestJobId = jobId;
+    const currentSourceId = `src-${this.sourceId}`;
+
+    if (this.worker) {
+      return new Promise<EncodeOutput>((resolve, reject) => {
+        this.pending.set(jobId, { resolve, reject });
+        const msg: EncodeWorkerRequest = {
+          type: 'encode',
+          id: jobId,
+          sourceId: currentSourceId,
+          crop: params.crop,
+          format: params.format,
+          mode: params.mode,
+          quality: params.quality,
+        };
+        this.worker!.postMessage(msg);
+      });
+    }
+
+    if (!this.sourceBitmap) {
+      throw new Error('No source bitmap set for main-thread encoding.');
+    }
+
+    return runEncodeSearch(
+      params,
+      createHtmlCanvasSurfaceFactory(this.sourceBitmap),
+      () => this.disposed || this.latestJobId !== jobId,
+    );
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.cancelActiveJob();
+    if (this.worker) {
+      this.worker.removeEventListener('message', this.handleWorkerMessage);
+      this.worker.removeEventListener('error', this.handleWorkerError);
+      this.worker.terminate();
+      this.worker = null;
+    }
+    this.sourceBitmap = null;
+  }
+}
+
+export function formatExtensionForMime(format: EncodableFormat): string {
+  switch (format) {
+    case 'image/jpeg':
+      return 'jpg';
+    case 'image/webp':
+      return 'webp';
+    case 'image/avif':
+      return 'avif';
+  }
+}
+
+export function formatLabelForMime(format: EncodableFormat): string {
+  switch (format) {
+    case 'image/jpeg':
+      return 'JPEG';
+    case 'image/webp':
+      return 'WebP';
+    case 'image/avif':
+      return 'AVIF';
+  }
+}
+
+export function buildOutputFilename(
+  inputName: string,
+  format: EncodableFormat,
+): string {
+  const ext = formatExtensionForMime(format);
+  const dotIndex = inputName.lastIndexOf('.');
+  const base = dotIndex > 0 ? inputName.slice(0, dotIndex) : inputName;
+  const cleanBase = base.trim() || 'photo';
+  return `${cleanBase}-4x6.${ext}`;
+}

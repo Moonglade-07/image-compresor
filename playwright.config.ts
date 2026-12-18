@@ -27,6 +27,7 @@ const executablePath = findLocalChromiumExecutable();
 
 export default defineConfig({
   testDir: './tests/e2e',
+  globalSetup: './scripts/generate-fixtures.mjs',
   timeout: 60_000,
   fullyParallel: false,
   retries: 0,

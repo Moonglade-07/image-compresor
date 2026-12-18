@@ -323,9 +323,11 @@ describe('decodeImage', () => {
             const shouldOrient = options?.imageOrientation === 'from-image';
             const swapsDimensions =
               shouldOrient && info.orientation >= 5 && info.orientation <= 8;
+            const orientedW = swapsDimensions ? info.height : info.width;
+            const orientedH = swapsDimensions ? info.width : info.height;
             return makeMockBitmap(
-              swapsDimensions ? info.height : info.width,
-              swapsDimensions ? info.width : info.height,
+              options?.resizeWidth ?? orientedW,
+              options?.resizeHeight ?? orientedH,
             );
           }
           if (format === 'png') {
@@ -478,7 +480,7 @@ describe('decodeImage', () => {
       expect(decoded.originalSize).toEqual({ width: 8, height: 16 });
     });
 
-    it('returns post-rotation 4000x6000 originalSize and downscales a 6000x4000 EXIF-6 JPEG once', async () => {
+    it('resizes during decode for a 6000x4000 EXIF-6 JPEG and returns post-rotation 4000x6000 originalSize', async () => {
       const largeRotatedJpeg = buildJpegFixture({
         width: 6000,
         height: 4000,
@@ -495,19 +497,38 @@ describe('decodeImage', () => {
       );
       expect(decoded.height).toBeGreaterThan(decoded.width);
 
-      // Step 1: decode file with from-image; Step 2: resize from already-oriented ImageBitmap without 'none'
-      expect(createImageBitmapSpy).toHaveBeenCalledTimes(2);
+      // Single-pass decode + resize using post-rotation dimensions from header
+      expect(createImageBitmapSpy).toHaveBeenCalledTimes(1);
       expect(createImageBitmapSpy.mock.calls[0][1]).toEqual({
         imageOrientation: 'from-image',
-      });
-      expect(createImageBitmapSpy.mock.calls[1][1]).toEqual({
         resizeWidth: decoded.width,
         resizeHeight: decoded.height,
         resizeQuality: 'high',
       });
+    });
 
-      const initialBitmap = await createImageBitmapSpy.mock.results[0].value;
-      expect(initialBitmap.close).toHaveBeenCalledTimes(1);
+    it('closes intermediate ImageBitmap if fallback two-step resize is triggered', async () => {
+      const largeRotatedJpeg = buildJpegFixture({
+        width: 6000,
+        height: 4000,
+        orientation: 6,
+      });
+      const wrongDirect = makeMockBitmap(5016, 3344);
+      const rawFull = makeMockBitmap(4000, 6000);
+      const finalScaled = makeMockBitmap(3344, 5016);
+      createImageBitmapSpy
+        .mockResolvedValueOnce(wrongDirect)
+        .mockResolvedValueOnce(rawFull)
+        .mockResolvedValueOnce(finalScaled);
+
+      const decoded = await decodeImage(
+        new File([largeRotatedJpeg], 'dslr-fallback.jpg'),
+      );
+
+      expect(wrongDirect.close).toHaveBeenCalledTimes(1);
+      expect(rawFull.close).toHaveBeenCalledTimes(1);
+      expect(decoded.width).toBe(3344);
+      expect(decoded.height).toBe(5016);
     });
   });
 
@@ -604,6 +625,29 @@ describe('decodeImage', () => {
       controller.abort();
 
       await assertion;
+      expect(terminateSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('terminates the HEIC worker and throws CorruptImageError when watchdog times out', async () => {
+      const heicBytes = buildFtypBox('heic', ['mif1']);
+      const terminateSpy = vi.fn();
+      const fakeWorker = {
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        postMessage: vi.fn(),
+        terminate: terminateSpy,
+      } as unknown as Worker;
+
+      const promise = decodeImage(new File([heicBytes], 'hang.heic'), {
+        spawnWorker: () => fakeWorker,
+        timeoutMs: 25,
+      });
+
+      await expect(promise).rejects.toBeInstanceOf(CorruptImageError);
+      await expect(promise).rejects.toMatchObject({
+        code: 'CORRUPT_OR_TRUNCATED',
+        message: expect.stringMatching(/timed out/i),
+      });
       expect(terminateSpy).toHaveBeenCalledTimes(1);
     });
   });

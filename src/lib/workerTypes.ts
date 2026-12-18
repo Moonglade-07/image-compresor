@@ -1,30 +1,6 @@
-export type OutputFormat = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/avif';
+import type { CropRect } from './crop';
 
-export interface CompressRequest {
-  type: 'compress';
-  id: string;
-  file: File;
-  format: OutputFormat;
-  quality: number;
-}
-
-export type WorkerRequest = CompressRequest;
-
-export interface CompressSuccessResponse {
-  type: 'result';
-  id: string;
-  blob: Blob;
-  width: number;
-  height: number;
-}
-
-export interface CompressErrorResponse {
-  type: 'error';
-  id: string;
-  message: string;
-}
-
-export type WorkerResponse = CompressSuccessResponse | CompressErrorResponse;
+export type EncodableFormat = 'image/jpeg' | 'image/webp' | 'image/avif';
 
 export interface HeicDecodeRequest {
   type: 'decode-heic';
@@ -32,7 +8,11 @@ export interface HeicDecodeRequest {
   buffer: ArrayBuffer;
 }
 
-export type HeicWorkerRequest = HeicDecodeRequest;
+export interface HeicPreloadRequest {
+  type: 'preload-heic';
+}
+
+export type HeicWorkerRequest = HeicDecodeRequest | HeicPreloadRequest;
 
 export interface HeicDecodeSuccessResponse {
   type: 'heic-decoded';
@@ -51,6 +31,66 @@ export interface HeicDecodeErrorResponse {
   message: string;
 }
 
+export interface HeicPreloadedResponse {
+  type: 'heic-preloaded';
+}
+
 export type HeicWorkerResponse =
   | HeicDecodeSuccessResponse
-  | HeicDecodeErrorResponse;
+  | HeicDecodeErrorResponse
+  | HeicPreloadedResponse;
+
+export interface EncodeSetSourceRequest {
+  type: 'set-source';
+  sourceId: string;
+  bitmap: ImageBitmap;
+}
+
+export interface EncodeJobRequest {
+  type: 'encode';
+  id: string;
+  sourceId: string;
+  crop: CropRect;
+  format: EncodableFormat;
+  mode: 'auto' | 'manual';
+  quality: number;
+}
+
+export interface EncodeCancelRequest {
+  type: 'cancel';
+  id: string;
+}
+
+export type EncodeWorkerRequest =
+  | EncodeSetSourceRequest
+  | EncodeJobRequest
+  | EncodeCancelRequest;
+
+export interface EncodeSuccessResponse {
+  type: 'encode-result';
+  id: string;
+  blob: Blob;
+  format: EncodableFormat;
+  width: number;
+  height: number;
+  quality: number;
+  twoMbQuality: number;
+  fitsAtMaxQuality: boolean;
+  wasResizedToFit: boolean;
+}
+
+export interface EncodeCancelledResponse {
+  type: 'encode-cancelled';
+  id: string;
+}
+
+export interface EncodeErrorResponse {
+  type: 'encode-error';
+  id: string;
+  message: string;
+}
+
+export type EncodeWorkerResponse =
+  | EncodeSuccessResponse
+  | EncodeCancelledResponse
+  | EncodeErrorResponse;

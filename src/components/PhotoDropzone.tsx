@@ -6,6 +6,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
 } from 'react';
+import { prefetchHeicDecoder } from '../lib/heic';
 import './PhotoDropzone.css';
 
 interface PhotoDropzoneProps {
@@ -72,6 +73,7 @@ export function PhotoDropzone({
 
   const openFilePicker = () => {
     if (!disabled) {
+      prefetchHeicDecoder();
       inputRef.current?.click();
     }
   };
@@ -90,6 +92,7 @@ export function PhotoDropzone({
     if (disabled) {
       return;
     }
+    prefetchHeicDecoder();
     dragDepthRef.current += 1;
     setIsDragging(true);
   };
