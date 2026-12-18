@@ -18,5 +18,11 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src/workers", "src/lib/workerTypes.ts"]
+  "include": [
+    "src/workers",
+    "src/lib/workerTypes.ts",
+    "src/lib/decodeTypes.ts",
+    "src/lib/isobmff.ts",
+    "src/lib/libheif-bundle.d.ts"
+  ]
 }

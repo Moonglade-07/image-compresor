@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import {
+  DecodeAbortedError,
   DecodeError,
   decodeImage,
   type DecodedImage,
@@ -10,60 +11,91 @@ import './EmptyState.css';
 type EmptyStateFeedback =
   | { kind: 'decoding'; fileName: string }
   | { kind: 'decoded'; fileName: string; decoded: DecodedImage }
-  | { kind: 'error'; message: string }
+  | { kind: 'error'; message: string; file: File }
   | null;
 
 interface EmptyStateProps {
   onDecoded?: (file: File, decoded: DecodedImage) => void;
 }
 
+type DebugWindow = Window & {
+  __lastDecodedImage?: DecodedImage;
+};
+
 export function EmptyState({ onDecoded }: EmptyStateProps) {
   const headingId = useId();
   const privacyId = useId();
   const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const activeBitmapRef = useRef<ImageBitmap | null>(null);
   const [feedback, setFeedback] = useState<EmptyStateFeedback>(null);
 
   const releaseActiveBitmap = () => {
     activeBitmapRef.current?.close?.();
     activeBitmapRef.current = null;
+    if (typeof window !== 'undefined') {
+      delete (window as DebugWindow).__lastDecodedImage;
+    }
   };
 
-  useEffect(() => releaseActiveBitmap, []);
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      releaseActiveBitmap();
+    };
+  }, []);
 
   const handleFileSelect = async (file: File) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     const requestId = ++requestIdRef.current;
     releaseActiveBitmap();
     setFeedback({ kind: 'decoding', fileName: file.name });
 
     try {
-      const decoded = await decodeImage(file);
-      if (requestId !== requestIdRef.current) {
+      const decoded = await decodeImage(file, { signal: controller.signal });
+      if (controller.signal.aborted || requestId !== requestIdRef.current) {
         decoded.bitmap.close?.();
         return;
       }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       activeBitmapRef.current = decoded.bitmap;
+      if (typeof window !== 'undefined') {
+        (window as DebugWindow).__lastDecodedImage = decoded;
+      }
       setFeedback({ kind: 'decoded', fileName: file.name, decoded });
       onDecoded?.(file, decoded);
     } catch (error) {
-      if (requestId !== requestIdRef.current) {
+      if (
+        error instanceof DecodeAbortedError ||
+        controller.signal.aborted ||
+        requestId !== requestIdRef.current
+      ) {
         return;
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
       }
       const message =
         error instanceof DecodeError
           ? error.message
           : "Couldn't open that file. Please try another photo.";
-      setFeedback({ kind: 'error', message });
+      setFeedback({ kind: 'error', message, file });
     }
   };
 
   const handleClear = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     requestIdRef.current += 1;
     releaseActiveBitmap();
     setFeedback(null);
   };
-
-  const isDecoding = feedback?.kind === 'decoding';
 
   return (
     <main className="empty-state" aria-labelledby={headingId}>
@@ -81,7 +113,6 @@ export function EmptyState({ onDecoded }: EmptyStateProps) {
           <PhotoDropzone
             describedById={privacyId}
             onFileSelect={handleFileSelect}
-            disabled={isDecoding}
           />
         </div>
 
@@ -113,32 +144,56 @@ export function EmptyState({ onDecoded }: EmptyStateProps) {
 
         <div
           className="empty-state__feedback"
+          role="status"
           aria-live="polite"
           aria-atomic="true"
         >
           {feedback?.kind === 'decoding' && (
-            <div className="empty-state__notice">
-              <span className="empty-state__notice-text">
-                Opening <strong>{feedback.fileName}</strong>…
-              </span>
+            <div className="empty-state__notice empty-state__notice--decoding">
+              <div className="empty-state__decoding-row">
+                <span className="empty-state__notice-text">
+                  Decoding <strong>{feedback.fileName}</strong>…
+                </span>
+                <button
+                  type="button"
+                  className="empty-state__notice-action"
+                  onClick={handleClear}
+                >
+                  Cancel
+                </button>
+              </div>
+              <div
+                className="empty-state__progress"
+                role="progressbar"
+                aria-label={`Decoding ${feedback.fileName}`}
+                aria-valuetext="Decoding photo"
+              >
+                <div className="empty-state__progress-bar" />
+              </div>
             </div>
           )}
 
           {feedback?.kind === 'error' && (
-            <div
-              className="empty-state__notice empty-state__notice--error"
-              role="alert"
-            >
+            <div className="empty-state__notice empty-state__notice--error">
               <span className="empty-state__notice-text">
                 {feedback.message}
               </span>
-              <button
-                type="button"
-                className="empty-state__notice-action"
-                onClick={handleClear}
-              >
-                Dismiss
-              </button>
+              <div className="empty-state__notice-actions">
+                <button
+                  type="button"
+                  className="empty-state__notice-action"
+                  onClick={() => void handleFileSelect(feedback.file)}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="empty-state__notice-action empty-state__notice-action--muted"
+                  onClick={handleClear}
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 

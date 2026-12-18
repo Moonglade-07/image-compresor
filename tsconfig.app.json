@@ -22,5 +22,5 @@
     "noUncheckedSideEffectImports": true
   },
   "include": ["src"],
-  "exclude": ["src/workers"]
+  "exclude": ["src/workers/compression.worker.ts", "src/workers/heic.worker.ts"]
 }

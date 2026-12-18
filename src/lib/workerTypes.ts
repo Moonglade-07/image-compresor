@@ -25,3 +25,32 @@ export interface CompressErrorResponse {
 }
 
 export type WorkerResponse = CompressSuccessResponse | CompressErrorResponse;
+
+export interface HeicDecodeRequest {
+  type: 'decode-heic';
+  id: string;
+  buffer: ArrayBuffer;
+}
+
+export type HeicWorkerRequest = HeicDecodeRequest;
+
+export interface HeicDecodeSuccessResponse {
+  type: 'heic-decoded';
+  id: string;
+  bitmap: ImageBitmap;
+  width: number;
+  height: number;
+  wasDownscaled: boolean;
+  originalSize: { width: number; height: number };
+}
+
+export interface HeicDecodeErrorResponse {
+  type: 'heic-error';
+  id: string;
+  code: 'CORRUPT_OR_TRUNCATED' | 'NOT_AN_IMAGE';
+  message: string;
+}
+
+export type HeicWorkerResponse =
+  | HeicDecodeSuccessResponse
+  | HeicDecodeErrorResponse;

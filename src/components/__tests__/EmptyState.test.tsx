@@ -1,7 +1,22 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as decodeModule from '../../lib/decode';
+import { CorruptImageError, DecodeAbortedError } from '../../lib/decodeTypes';
 import { EmptyState } from '../EmptyState';
+
+function makeValidPngFile(name = 'portrait.png'): File {
+  const pngBytes = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x06, 0x40, 0x00, 0x00, 0x04, 0xb0,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x02, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+  return new File([pngBytes], name, { type: 'image/png' });
+}
 
 describe('EmptyState', () => {
   let container: HTMLDivElement;
@@ -9,7 +24,9 @@ describe('EmptyState', () => {
   let originalCreateImageBitmap: typeof globalThis.createImageBitmap | undefined;
 
   beforeEach(() => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    (
+      globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
     originalCreateImageBitmap = globalThis.createImageBitmap;
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -48,19 +65,136 @@ describe('EmptyState', () => {
     const input = container.querySelector(
       'input[type="file"]',
     ) as HTMLInputElement | null;
-    expect(input).not.toBeNull();
     expect(input?.getAttribute('accept')).toBe('image/*,.heic,.heif');
   });
 
-  it('accepts any file via paste/drop/picker and surfaces decode errors in aria-live', async () => {
+  it('shows decoding filename + indeterminate progressbar in aria-live and supports Cancel', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(decodeModule, 'decodeImage').mockImplementation((_file, opts) => {
+      capturedSignal = opts?.signal;
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(new DecodeAbortedError());
+        });
+      });
+    });
+
     await act(async () => {
       root.render(<EmptyState />);
     });
 
     const dropzone = container.querySelector('.dropzone')!;
-    const badFile = new File(['plain text'], 'notes.txt', {
-      type: 'text/plain',
+    const file = new File(['dummy'], 'sideways-10mb.heic');
+
+    await act(async () => {
+      const dropEvent = new Event('drop', {
+        bubbles: true,
+        cancelable: true,
+      }) as DragEvent;
+      Object.defineProperty(dropEvent, 'dataTransfer', {
+        value: { files: [file], items: [] },
+      });
+      dropzone.dispatchEvent(dropEvent);
     });
+
+    const liveRegion = container.querySelector('[aria-live="polite"]')!;
+    expect(liveRegion.textContent).toContain('sideways-10mb.heic');
+    expect(liveRegion.querySelector('[role="progressbar"]')).not.toBeNull();
+
+    const cancelBtn = Array.from(liveRegion.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Cancel',
+    )!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(liveRegion.textContent).toBe('');
+  });
+
+  it('aborts in-flight decode when replacing the file mid-decode', async () => {
+    const signals: AbortSignal[] = [];
+    const closeSpy = vi.fn();
+
+    vi.spyOn(decodeModule, 'decodeImage')
+      .mockImplementationOnce((_file, opts) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () =>
+            reject(new DecodeAbortedError()),
+          );
+        });
+      })
+      .mockImplementationOnce(async (_file, opts) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return {
+          bitmap: {
+            width: 800,
+            height: 600,
+            close: closeSpy,
+          } as unknown as ImageBitmap,
+          width: 800,
+          height: 600,
+          wasDownscaled: false,
+          originalSize: { width: 800, height: 600 },
+        };
+      });
+
+    await act(async () => {
+      root.render(<EmptyState />);
+    });
+
+    const dropzone = container.querySelector('.dropzone')!;
+    const first = new File(['a'], 'first.heic');
+    const second = makeValidPngFile('second.png');
+
+    await act(async () => {
+      const e1 = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(e1, 'dataTransfer', {
+        value: { files: [first], items: [] },
+      });
+      dropzone.dispatchEvent(e1);
+    });
+
+    await act(async () => {
+      const e2 = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(e2, 'dataTransfer', {
+        value: { files: [second], items: [] },
+      });
+      dropzone.dispatchEvent(e2);
+    });
+
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+    const liveRegion = container.querySelector('[aria-live="polite"]')!;
+    expect(liveRegion.textContent).toContain('second.png');
+    expect(liveRegion.textContent).toContain('800 × 600');
+  });
+
+  it('shows friendly error with Retry button and recovers when Retry succeeds', async () => {
+    const closeSpy = vi.fn();
+    vi.spyOn(decodeModule, 'decodeImage')
+      .mockRejectedValueOnce(
+        new CorruptImageError('Temporary worker error. Try again.'),
+      )
+      .mockResolvedValueOnce({
+        bitmap: {
+          width: 1200,
+          height: 900,
+          close: closeSpy,
+        } as unknown as ImageBitmap,
+        width: 1200,
+        height: 900,
+        wasDownscaled: false,
+        originalSize: { width: 1200, height: 900 },
+      });
+
+    await act(async () => {
+      root.render(<EmptyState />);
+    });
+
+    const dropzone = container.querySelector('.dropzone')!;
+    const file = makeValidPngFile('retry.png');
 
     await act(async () => {
       const pasteEvent = new Event('paste', {
@@ -68,63 +202,30 @@ describe('EmptyState', () => {
         cancelable: true,
       }) as ClipboardEvent;
       Object.defineProperty(pasteEvent, 'clipboardData', {
-        value: { files: [badFile], items: [] },
+        value: { files: [file], items: [] },
       });
       dropzone.dispatchEvent(pasteEvent);
     });
 
     const liveRegion = container.querySelector('[aria-live="polite"]')!;
-    expect(liveRegion.textContent).toMatch(/doesn't look like an image/i);
-  });
+    expect(liveRegion.textContent).toContain('Temporary worker error');
 
-  it('shows file name and dimensions placeholder after decoding and closes bitmap on Clear', async () => {
-    const closeSpy = vi.fn();
-    globalThis.createImageBitmap = vi.fn(async () => {
-      return {
-        width: 1600,
-        height: 1200,
-        close: closeSpy,
-      } as unknown as ImageBitmap;
-    }) as unknown as typeof globalThis.createImageBitmap;
-
+    const retryBtn = Array.from(liveRegion.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Retry',
+    )!;
     await act(async () => {
-      root.render(<EmptyState />);
+      retryBtn.click();
     });
 
-    const pngBytes = new Uint8Array([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-      0x00, 0x00, 0x06, 0x40, 0x00, 0x00, 0x04, 0xb0,
-      0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x02, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c,
-      0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ]);
-    const validFile = new File([pngBytes], 'portrait.png', {
-      type: 'image/png',
-    });
+    expect(liveRegion.textContent).toContain('retry.png');
+    expect(liveRegion.textContent).toContain('1200 × 900');
 
-    const dropzone = container.querySelector('.dropzone')!;
-    await act(async () => {
-      const dropEvent = new Event('drop', {
-        bubbles: true,
-        cancelable: true,
-      }) as DragEvent;
-      Object.defineProperty(dropEvent, 'dataTransfer', {
-        value: { files: [validFile], items: [] },
-      });
-      dropzone.dispatchEvent(dropEvent);
-    });
-
-    const liveRegion = container.querySelector('[aria-live="polite"]')!;
-    expect(liveRegion.textContent).toContain('portrait.png');
-    expect(liveRegion.textContent).toContain('1600 × 1200');
-
-    const clearBtn = liveRegion.querySelector('button')!;
+    const clearBtn = Array.from(liveRegion.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Clear',
+    )!;
     await act(async () => {
       clearBtn.click();
     });
-
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(liveRegion.textContent).toBe('');
   });

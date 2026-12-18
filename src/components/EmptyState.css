@@ -80,6 +80,47 @@
   color: var(--color-ink);
 }
 
+.empty-state__notice--decoding {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+}
+
+.empty-state__decoding-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.empty-state__progress {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  overflow: hidden;
+  background-color: var(--color-border);
+  border-radius: 1px;
+}
+
+.empty-state__progress-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 35%;
+  background-color: var(--color-accent);
+  animation: indeterminate-slide 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes indeterminate-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(385%);
+  }
+}
+
 .empty-state__notice--error {
   border-color: var(--color-error-border);
   background-color: var(--color-error-surface);
@@ -89,6 +130,13 @@
 .empty-state__notice-text {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.empty-state__notice-actions {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-shrink: 0;
 }
 
 .empty-state__notice-action {
@@ -104,6 +152,10 @@
   text-underline-offset: 0.2em;
 }
 
+.empty-state__notice-action--muted {
+  color: var(--color-ink-muted);
+}
+
 .empty-state__notice-action:hover {
   color: var(--color-accent-hover);
 }
@@ -114,10 +166,22 @@
   border-radius: 2px;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .empty-state__progress-bar {
+    width: 100%;
+    transform: none;
+    animation: none;
+  }
+}
+
 @media (max-width: 420px) {
   .empty-state__notice {
     flex-direction: column;
     align-items: flex-start;
     gap: var(--space-2);
+  }
+
+  .empty-state__decoding-row {
+    width: 100%;
   }
 }

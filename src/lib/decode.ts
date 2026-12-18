@@ -1,27 +1,46 @@
-export const SAFE_CANVAS_MAX_PIXELS = 16_777_216;
+import {
+  CorruptImageError,
+  DecodeAbortedError,
+  DecodeError,
+  EmptyFileError,
+  NotAnImageError,
+  SAFE_CANVAS_MAX_PIXELS,
+  SvgDimensionsError,
+  computeScaledDimensions,
+  type DecodeErrorCode,
+  type DecodedImage,
+  type ImageDimensions,
+} from './decodeTypes';
+import { decodeHeic, type DecodeHeicOptions } from './heic';
+
+export {
+  CorruptImageError,
+  DecodeAbortedError,
+  DecodeError,
+  EmptyFileError,
+  NotAnImageError,
+  SAFE_CANVAS_MAX_PIXELS,
+  SvgDimensionsError,
+  computeScaledDimensions,
+  type DecodeErrorCode,
+  type DecodedImage,
+  type ImageDimensions,
+};
+
 const SENSIBLE_SVG_MIN_LONG_EDGE = 1024;
-const MAGIC_HEADER_BYTES = 32;
+const SNIFF_HEADER_BYTES = 1024;
+const FTYP_SCAN_MAX_BYTES = 256;
 
 const HEIC_FTYP_BRANDS = new Set([
   'heic',
   'heix',
   'hevc',
   'hevx',
+  'heim',
+  'heis',
   'mif1',
   'msf1',
   'heif',
-  'heim',
-  'heis',
-]);
-
-const HEIC_EXPLICIT_BRANDS = new Set([
-  'heic',
-  'heix',
-  'hevc',
-  'hevx',
-  'heif',
-  'heim',
-  'heis',
 ]);
 
 const AVIF_FTYP_BRANDS = new Set(['avif', 'avis']);
@@ -37,85 +56,7 @@ export type DetectedImageFormat =
   | 'svg'
   | 'heic';
 
-export type DecodeErrorCode =
-  | 'EMPTY_FILE'
-  | 'NOT_AN_IMAGE'
-  | 'CORRUPT_OR_TRUNCATED'
-  | 'UNSUPPORTED_YET'
-  | 'SVG_NO_DIMENSIONS';
-
-export class DecodeError extends Error {
-  readonly code: DecodeErrorCode;
-
-  constructor(code: DecodeErrorCode, message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = 'DecodeError';
-    this.code = code;
-  }
-}
-
-export class EmptyFileError extends DecodeError {
-  constructor(
-    message = 'This file is empty (0 bytes). Please choose a valid photo.',
-  ) {
-    super('EMPTY_FILE', message);
-    this.name = 'EmptyFileError';
-  }
-}
-
-export class NotAnImageError extends DecodeError {
-  constructor(
-    message = "This file doesn't look like an image. Please choose a photo file.",
-  ) {
-    super('NOT_AN_IMAGE', message);
-    this.name = 'NotAnImageError';
-  }
-}
-
-export class CorruptImageError extends DecodeError {
-  constructor(
-    message = "This photo appears to be damaged or incomplete and couldn't be opened.",
-    options?: ErrorOptions,
-  ) {
-    super('CORRUPT_OR_TRUNCATED', message, options);
-    this.name = 'CorruptImageError';
-  }
-}
-
-export class UnsupportedYetError extends DecodeError {
-  readonly format: 'heic';
-
-  constructor(
-    format: 'heic' = 'heic',
-    message = "HEIC and HEIF photos aren't supported just yet — support is coming next.",
-  ) {
-    super('UNSUPPORTED_YET', message);
-    this.name = 'UnsupportedYetError';
-    this.format = format;
-  }
-}
-
-export class SvgDimensionsError extends DecodeError {
-  constructor(
-    message = "This SVG doesn't specify a width, height, or viewBox, so it can't be sized.",
-  ) {
-    super('SVG_NO_DIMENSIONS', message);
-    this.name = 'SvgDimensionsError';
-  }
-}
-
-export interface ImageDimensions {
-  width: number;
-  height: number;
-}
-
-export interface DecodedImage {
-  bitmap: ImageBitmap;
-  width: number;
-  height: number;
-  wasDownscaled: boolean;
-  originalSize: ImageDimensions;
-}
+export interface DecodeImageOptions extends DecodeHeicOptions {}
 
 function readAscii(bytes: Uint8Array, start: number, length: number): string {
   let out = '';
@@ -167,64 +108,90 @@ function detectFtypFormat(header: Uint8Array): 'avif' | 'heic' | null {
     return null;
   }
 
-  const majorBrand = readAscii(header, 8, 4).toLowerCase();
   const limit =
-    boxSize === 0 ? header.length : Math.min(header.length, boxSize);
+    boxSize === 0
+      ? Math.min(header.length, FTYP_SCAN_MAX_BYTES)
+      : Math.min(header.length, boxSize, FTYP_SCAN_MAX_BYTES);
 
+  const majorBrand = readAscii(header, 8, 4).toLowerCase();
   const brands: string[] = [majorBrand];
+
   for (let offset = 16; offset + 4 <= limit; offset += 4) {
     brands.push(readAscii(header, offset, 4).toLowerCase());
   }
 
-  if (HEIC_EXPLICIT_BRANDS.has(majorBrand)) {
+  const isAvifMajor = AVIF_FTYP_BRANDS.has(majorBrand);
+  const hasHeicBrand = brands.some((brand) => HEIC_FTYP_BRANDS.has(brand));
+
+  if (hasHeicBrand && !isAvifMajor) {
     return 'heic';
   }
-  if (brands.some((brand) => AVIF_FTYP_BRANDS.has(brand))) {
+  if (isAvifMajor || brands.some((brand) => AVIF_FTYP_BRANDS.has(brand))) {
     return 'avif';
-  }
-  if (brands.some((brand) => HEIC_FTYP_BRANDS.has(brand))) {
-    return 'heic';
   }
 
   return null;
 }
 
 function isSvgMagicPrefix(header: Uint8Array): boolean {
-  let offset = 0;
+  const sample = header.subarray(0, Math.min(header.length, SNIFF_HEADER_BYTES));
+  let text = new TextDecoder('utf-8', { fatal: false }).decode(sample);
 
-  if (
-    header.length >= 3 &&
-    header[0] === 0xef &&
-    header[1] === 0xbb &&
-    header[2] === 0xbf
-  ) {
-    offset = 3;
+  if (text.startsWith('\uFEFF')) {
+    text = text.slice(1);
   }
 
-  while (offset < header.length && header[offset] <= 0x20) {
-    offset += 1;
+  let progressed = true;
+  while (progressed && text.length > 0) {
+    progressed = false;
+
+    const wsMatch = /^\s+/.exec(text);
+    if (wsMatch) {
+      text = text.slice(wsMatch[0].length);
+      progressed = true;
+      continue;
+    }
+
+    const piMatch = /^<\?[\s\S]*?\?>/.exec(text);
+    if (piMatch) {
+      text = text.slice(piMatch[0].length);
+      progressed = true;
+      continue;
+    }
+
+    const commentMatch = /^<!--[\s\S]*?-->/.exec(text);
+    if (commentMatch) {
+      text = text.slice(commentMatch[0].length);
+      progressed = true;
+      continue;
+    }
+
+    const doctypeMatch = /^<!doctype\b(?:\[[\s\S]*?\]|[^>])*>/i.exec(text);
+    if (doctypeMatch) {
+      if (/^<!doctype\s+html\b/i.test(doctypeMatch[0])) {
+        return false;
+      }
+      text = text.slice(doctypeMatch[0].length);
+      progressed = true;
+    }
   }
 
-  if (offset >= header.length) {
-    return false;
-  }
-
-  const prefix = readAscii(header, offset, header.length - offset).toLowerCase();
-  return (
-    /^<svg(?:[\s>/]|$)/.test(prefix) ||
-    prefix.startsWith('<!doctype svg') ||
-    prefix.startsWith('<?xml') ||
-    prefix.startsWith('<!--')
-  );
+  return /^<svg(?:\s|>|\/|$)/i.test(text);
 }
 
 /**
- * Sniffs an image format strictly from the first 32 magic bytes.
+ * Sniffs an image format strictly from magic bytes (up to 256 bytes for ISO-BMFF
+ * ftyp brands and 1 KB for SVG text prologs).
  */
 export function detectImageFormatFromBytes(
   header: Uint8Array,
 ): DetectedImageFormat | null {
-  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+  if (
+    header.length >= 3 &&
+    header[0] === 0xff &&
+    header[1] === 0xd8 &&
+    header[2] === 0xff
+  ) {
     return 'jpeg';
   }
 
@@ -324,7 +291,11 @@ function validateJpegStructure(bytes: Uint8Array): void {
     const marker = bytes[offset];
     offset += 1;
 
-    if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+    if (
+      marker === 0x00 ||
+      (marker >= 0xd0 && marker <= 0xd7) ||
+      marker === 0x01
+    ) {
       continue;
     }
     if (marker === 0xd9) {
@@ -619,7 +590,6 @@ export function extractSvgIntrinsicDimensions(svgText: string): {
   let widthAttr: string | null = null;
   let heightAttr: string | null = null;
   let viewBoxAttr: string | null = null;
-  let serializedSvg = svgText;
 
   if (typeof DOMParser !== 'undefined') {
     const parser = new DOMParser();
@@ -684,28 +654,7 @@ export function extractSvgIntrinsicDimensions(svgText: string): {
     throw new SvgDimensionsError();
   }
 
-  return { width, height, normalizedSvgText: serializedSvg };
-}
-
-export function computeScaledDimensions(
-  width: number,
-  height: number,
-  maxPixels: number = SAFE_CANVAS_MAX_PIXELS,
-): {
-  width: number;
-  height: number;
-  wasDownscaled: boolean;
-} {
-  const pixelCount = width * height;
-  if (pixelCount <= maxPixels) {
-    return { width, height, wasDownscaled: false };
-  }
-  const scale = Math.sqrt(maxPixels / pixelCount);
-  return {
-    width: Math.max(1, Math.floor(width * scale)),
-    height: Math.max(1, Math.floor(height * scale)),
-    wasDownscaled: true,
-  };
+  return { width, height, normalizedSvgText: svgText };
 }
 
 function injectSvgRasterSize(
@@ -746,8 +695,15 @@ function injectSvgRasterSize(
   });
 }
 
-async function decodeSvg(file: Blob): Promise<DecodedImage> {
+async function decodeSvg(
+  file: Blob,
+  signal?: AbortSignal,
+): Promise<DecodedImage> {
   const svgText = await file.text();
+  if (signal?.aborted) {
+    throw new DecodeAbortedError();
+  }
+
   const { width: intrinsicW, height: intrinsicH } =
     extractSvgIntrinsicDimensions(svgText);
 
@@ -770,7 +726,8 @@ async function decodeSvg(file: Blob): Promise<DecodedImage> {
     Math.max(1, Math.round(targetW)),
     Math.max(1, Math.round(targetH)),
   );
-  const wasDownscaled = originalSize.width * originalSize.height > SAFE_CANVAS_MAX_PIXELS;
+  const wasDownscaled =
+    originalSize.width * originalSize.height > SAFE_CANVAS_MAX_PIXELS;
 
   const sizedSvg = injectSvgRasterSize(
     svgText,
@@ -790,6 +747,10 @@ async function decodeSvg(file: Blob): Promise<DecodedImage> {
       element.onerror = () => reject(new CorruptImageError());
       element.src = objectUrl;
     });
+
+    if (signal?.aborted) {
+      throw new DecodeAbortedError();
+    }
 
     if (typeof OffscreenCanvas !== 'undefined') {
       const canvas = new OffscreenCanvas(scaled.width, scaled.height);
@@ -846,10 +807,15 @@ async function decodeSvg(file: Blob): Promise<DecodedImage> {
 async function decodeRaster(
   file: Blob,
   format: Exclude<DetectedImageFormat, 'svg' | 'heic'>,
+  signal?: AbortSignal,
 ): Promise<DecodedImage> {
   const bytes = new Uint8Array(await file.arrayBuffer());
+  if (signal?.aborted) {
+    throw new DecodeAbortedError();
+  }
   validateRasterContainer(format, bytes);
 
+  // Decode with 'from-image' once so rawBitmap is post-rotation before any resize.
   let rawBitmap: ImageBitmap;
   try {
     rawBitmap = await createImageBitmap(file, {
@@ -857,6 +823,11 @@ async function decodeRaster(
     });
   } catch (error) {
     throw new CorruptImageError(undefined, { cause: error });
+  }
+
+  if (signal?.aborted) {
+    rawBitmap.close?.();
+    throw new DecodeAbortedError();
   }
 
   if (rawBitmap.width === 0 || rawBitmap.height === 0) {
@@ -880,13 +851,18 @@ async function decodeRaster(
     };
   }
 
+  // Resize directly from the already-oriented ImageBitmap so orientation is never
+  // applied twice or dropped by imageOrientation: 'none'.
   try {
     const downscaledBitmap = await createImageBitmap(rawBitmap, {
       resizeWidth: scaled.width,
       resizeHeight: scaled.height,
       resizeQuality: 'high',
-      imageOrientation: 'none',
     });
+    if (signal?.aborted) {
+      downscaledBitmap.close?.();
+      throw new DecodeAbortedError();
+    }
     return {
       bitmap: downscaledBitmap,
       width: downscaledBitmap.width,
@@ -895,6 +871,9 @@ async function decodeRaster(
       originalSize,
     };
   } catch (error) {
+    if (error instanceof DecodeAbortedError) {
+      throw error;
+    }
     throw new CorruptImageError(undefined, { cause: error });
   } finally {
     rawBitmap.close?.();
@@ -902,16 +881,29 @@ async function decodeRaster(
 }
 
 /**
- * Decodes a photo from magic bytes with EXIF orientation applied exactly once
+ * Decodes a photo from magic bytes with orientation applied exactly once
  * and safe downscaling for iOS Safari's ~16.7M pixel canvas limit.
  */
-export async function decodeImage(file: Blob): Promise<DecodedImage> {
+export async function decodeImage(
+  file: Blob,
+  options: DecodeImageOptions = {},
+): Promise<DecodedImage> {
+  const { signal, spawnWorker } = options;
+
+  if (signal?.aborted) {
+    throw new DecodeAbortedError();
+  }
+
   if (file.size === 0) {
     throw new EmptyFileError();
   }
 
-  const headerSlice = file.slice(0, MAGIC_HEADER_BYTES);
+  const headerSlice = file.slice(0, SNIFF_HEADER_BYTES);
   const headerBytes = new Uint8Array(await headerSlice.arrayBuffer());
+  if (signal?.aborted) {
+    throw new DecodeAbortedError();
+  }
+
   const format = detectImageFormatFromBytes(headerBytes);
 
   if (!format) {
@@ -919,12 +911,12 @@ export async function decodeImage(file: Blob): Promise<DecodedImage> {
   }
 
   if (format === 'heic') {
-    throw new UnsupportedYetError('heic');
+    return decodeHeic(file, { signal, spawnWorker });
   }
 
   if (format === 'svg') {
-    return decodeSvg(file);
+    return decodeSvg(file, signal);
   }
 
-  return decodeRaster(file, format);
+  return decodeRaster(file, format, signal);
 }
