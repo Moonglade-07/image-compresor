@@ -18,10 +18,11 @@ logs/
 *.log
 npm-debug.log*
 
-# Playwright test artifacts
+# Playwright test & design review artifacts
 test-results/
 playwright-report/
 blob-report/
+review-shots/
 
 # Large generated test fixtures (created by scripts/generate-fixtures.mjs)
 tests/fixtures/large-40mp-rotated.jpg

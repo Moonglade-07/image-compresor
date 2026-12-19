@@ -160,7 +160,9 @@ export interface MatrixFixturePaths {
   animatedGif: string;
   vectorSvg: string;
   portrait2x3Jpg: string;
+  portraitHires2x3Jpg: string;
   landscape4x3Jpg: string;
+  landscapeHires4x3Jpg: string;
   square1x1Jpg: string;
   tiny100x100Png: string;
   solidMagentaJpg: string;
@@ -181,7 +183,9 @@ export function getMatrixFixturePaths(): MatrixFixturePaths {
     animatedGif: path.join(MATRIX_FIXTURES_DIR, 'animated.gif'),
     vectorSvg: path.join(MATRIX_FIXTURES_DIR, 'vector.svg'),
     portrait2x3Jpg: path.join(MATRIX_FIXTURES_DIR, 'portrait-2x3.jpg'),
+    portraitHires2x3Jpg: path.join(MATRIX_FIXTURES_DIR, 'portrait-hires-2x3.jpg'),
     landscape4x3Jpg: path.join(MATRIX_FIXTURES_DIR, 'landscape-4x3.jpg'),
+    landscapeHires4x3Jpg: path.join(MATRIX_FIXTURES_DIR, 'landscape-hires-4x3.jpg'),
     square1x1Jpg: path.join(MATRIX_FIXTURES_DIR, 'square-1x1.jpg'),
     tiny100x100Png: path.join(MATRIX_FIXTURES_DIR, 'tiny-100x100.png'),
     solidMagentaJpg: path.join(MATRIX_FIXTURES_DIR, 'solid-magenta.jpg'),
@@ -220,9 +224,22 @@ export async function ensureMatrixFixtures(force = false): Promise<MatrixFixture
     encodeRgb24Image(ffmpeg, 900, 1350, rgb, paths.portrait2x3Jpg, 'mjpeg');
   }
 
+  if (force || !fs.existsSync(paths.portraitHires2x3Jpg)) {
+    const rgb = buildQuadrantRgb24(2400, 3600, STANDARD_QUADRANTS, {
+      radius: 260,
+      rgb: [20, 220, 230],
+    });
+    encodeRgb24Image(ffmpeg, 2400, 3600, rgb, paths.portraitHires2x3Jpg, 'mjpeg');
+  }
+
   if (force || !fs.existsSync(paths.landscape4x3Jpg)) {
     const rgb = buildQuadrantRgb24(1200, 900, STANDARD_QUADRANTS);
     encodeRgb24Image(ffmpeg, 1200, 900, rgb, paths.landscape4x3Jpg, 'mjpeg');
+  }
+
+  if (force || !fs.existsSync(paths.landscapeHires4x3Jpg)) {
+    const rgb = buildQuadrantRgb24(3600, 2700, STANDARD_QUADRANTS);
+    encodeRgb24Image(ffmpeg, 3600, 2700, rgb, paths.landscapeHires4x3Jpg, 'mjpeg');
   }
 
   if (force || !fs.existsSync(paths.square1x1Jpg)) {

@@ -279,5 +279,44 @@ describe('buildOutputFilename', () => {
     const longStem = 'a'.repeat(80);
     const longOut = buildOutputFilename(`${longStem}.jpg`, 'image/jpeg');
     expect(longOut).toBe(`${'a'.repeat(64)}-4x6.jpg`);
+
+    // Windows reserved names (bare or before dots, case-insensitive)
+    for (const reserved of [
+      'CON',
+      'con.jpg',
+      'PRN.png',
+      'aux.webp',
+      'nul.heic',
+      'COM1.jpg',
+      'com9.backup.jpg',
+      'LPT1.JPG',
+      'lpt9',
+      '  con . .jpg',
+    ]) {
+      expect(buildOutputFilename(reserved, 'image/jpeg')).toBe('photo-4x6.jpg');
+    }
+
+    // Trailing dots & spaces stripped even after length cap
+    expect(buildOutputFilename('vacation photo . . . .jpg', 'image/jpeg')).toBe(
+      'vacation photo-4x6.jpg',
+    );
+
+    // Long Unicode names capped safely by UTF-8 bytes without splitting surrogate pairs
+    const utf8Len = (value: string) => new TextEncoder().encode(value).length;
+    const emojiName = `${'🌸'.repeat(50)}.jpg`;
+    const emojiOut = buildOutputFilename(emojiName, 'image/jpeg');
+    expect(emojiOut).toMatch(/-4x6\.jpg$/);
+    expect(utf8Len(emojiOut)).toBeLessThanOrEqual(89);
+    expect(emojiOut.includes('\uFFFD')).toBe(false);
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+        emojiOut,
+      ),
+    ).toBe(false);
+
+    const cjkName = `${'写真テスト'.repeat(20)}.png`;
+    const cjkOut = buildOutputFilename(cjkName, 'image/jpeg');
+    expect(utf8Len(cjkOut)).toBeLessThanOrEqual(89);
+    expect(cjkOut).toMatch(/-4x6\.jpg$/);
   });
 });

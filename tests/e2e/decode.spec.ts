@@ -4,6 +4,42 @@ import { expect, test, type Page } from '@playwright/test';
 
 const FIXTURES_DIR = path.resolve(process.cwd(), 'tests/fixtures');
 
+const decodeConsoleIssues = new WeakMap<
+  Page,
+  { csp: string[]; errors: string[]; warnings: string[]; pageErrors: string[] }
+>();
+
+test.beforeEach(async ({ page }) => {
+  const bucket = {
+    csp: [] as string[],
+    errors: [] as string[],
+    warnings: [] as string[],
+    pageErrors: [] as string[],
+  };
+  decodeConsoleIssues.set(page, bucket);
+  page.on('pageerror', (err) => bucket.pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    const text = msg.text();
+    if (/content[- ]security[- ]policy/i.test(text)) {
+      bucket.csp.push(text);
+    }
+    if (msg.type() === 'error') {
+      bucket.errors.push(text);
+    } else if (msg.type() === 'warning') {
+      bucket.warnings.push(text);
+    }
+  });
+});
+
+test.afterEach(async ({ page }) => {
+  const bucket = decodeConsoleIssues.get(page);
+  if (!bucket) return;
+  expect(bucket.csp, 'No Content Security Policy console messages allowed').toEqual([]);
+  expect(bucket.errors, 'No console errors allowed').toEqual([]);
+  expect(bucket.warnings, 'No console warnings allowed').toEqual([]);
+  expect(bucket.pageErrors, 'No uncaught page errors allowed').toEqual([]);
+});
+
 interface CornerSample {
   width: number;
   height: number;
@@ -55,7 +91,7 @@ async function downloadAndSampleExport(
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) {
         throw new Error('2D context unavailable');
       }

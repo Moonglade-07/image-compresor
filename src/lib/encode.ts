@@ -337,12 +337,43 @@ export function formatLabelForMime(format: EncodableFormat): string {
   }
 }
 
-const MAX_OUTPUT_STEM_LENGTH = 64;
+const MAX_OUTPUT_STEM_CHARS = 64;
+const MAX_OUTPUT_STEM_BYTES = 80;
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const UTF8_ENCODER = new TextEncoder();
+
+function truncateUtf8Safe(input: string, maxChars: number, maxBytes: number): string {
+  let out = '';
+  let chars = 0;
+  let bytes = 0;
+  for (const ch of input) {
+    const chBytes = UTF8_ENCODER.encode(ch).length;
+    if (chars + 1 > maxChars || bytes + chBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    chars += 1;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+function isWindowsReservedStem(stem: string): boolean {
+  if (!stem) {
+    return false;
+  }
+  if (WINDOWS_RESERVED_NAME_RE.test(stem)) {
+    return true;
+  }
+  const firstSegment = stem.split('.')[0] ?? '';
+  return WINDOWS_RESERVED_NAME_RE.test(firstSegment);
+}
 
 /**
  * Sanitizes an arbitrary input filename into `{stem}-4x6.{ext}` by stripping
  * path prefixes, forbidden/control characters, collapsing consecutive dots,
- * and trimming leading dots and trailing punctuation.
+ * trimming leading dots and trailing dots/spaces, escaping Windows reserved names,
+ * and capping Unicode length cleanly by both code points and UTF-8 bytes.
  */
 export function buildOutputFilename(
   inputName: string,
@@ -362,15 +393,15 @@ export function buildOutputFilename(
   let stem = rawStem
     .trim()
     .replace(/\.{2,}/g, '.')
-    .replace(/^\.+/, '')
+    .replace(/^[\s.]+/, '')
     .replace(/[.\-\s]+$/, '');
 
-  if (stem.length > MAX_OUTPUT_STEM_LENGTH) {
-    stem = stem
-      .slice(0, MAX_OUTPUT_STEM_LENGTH)
-      .replace(/[.\-\s]+$/, '');
+  stem = truncateUtf8Safe(stem, MAX_OUTPUT_STEM_CHARS, MAX_OUTPUT_STEM_BYTES)
+    .replace(/[.\-\s]+$/, '');
+
+  if (!stem || isWindowsReservedStem(stem)) {
+    stem = 'photo';
   }
 
-  const finalStem = stem || 'photo';
-  return `${finalStem}-4x6.${ext}`;
+  return `${stem}-4x6.${ext}`;
 }

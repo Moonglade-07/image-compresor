@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { defineConfig } from '@playwright/test';
+import { defineConfig, devices } from '@playwright/test';
 
 function findLocalChromiumExecutable(): string | undefined {
+  if (process.platform !== 'win32') {
+    return undefined;
+  }
   const cacheDir = path.join(os.homedir(), 'AppData', 'Local', 'ms-playwright');
   if (!fs.existsSync(cacheDir)) {
     return undefined;
@@ -23,7 +26,8 @@ function findLocalChromiumExecutable(): string | undefined {
   return undefined;
 }
 
-const executablePath = findLocalChromiumExecutable();
+const chromiumExecutablePath = findLocalChromiumExecutable();
+const externalBaseUrl = process.env.PLAYWRIGHT_BASE_URL;
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -32,14 +36,38 @@ export default defineConfig({
   fullyParallel: false,
   retries: 0,
   use: {
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL: externalBaseUrl || 'http://127.0.0.1:4173',
     headless: true,
-    launchOptions: executablePath ? { executablePath } : undefined,
   },
-  webServer: {
-    command: 'npm run preview -- --host 127.0.0.1 --port 4173 --strictPort',
-    url: 'http://127.0.0.1:4173',
-    reuseExistingServer: false,
-    timeout: 30_000,
-  },
+  projects: [
+    {
+      name: 'chromium',
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: chromiumExecutablePath
+          ? { executablePath: chromiumExecutablePath }
+          : undefined,
+      },
+    },
+    {
+      name: 'firefox',
+      use: {
+        ...devices['Desktop Firefox'],
+      },
+    },
+    {
+      name: 'webkit',
+      use: {
+        ...devices['Desktop Safari'],
+      },
+    },
+  ],
+  webServer: externalBaseUrl
+    ? undefined
+    : {
+        command: 'npm run preview -- --host 127.0.0.1 --port 4173 --strictPort',
+        url: 'http://127.0.0.1:4173',
+        reuseExistingServer: false,
+        timeout: 30_000,
+      },
 });
