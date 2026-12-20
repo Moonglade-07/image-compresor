@@ -10,6 +10,7 @@ import {
   decodeImage,
   detectImageFormatFromBytes,
 } from '../decode';
+import { isHeicChunkReady, resetHeicStateForTest } from '../heic';
 
 type MockBitmap = ImageBitmap & {
   close: ReturnType<typeof vi.fn<() => void>>;
@@ -533,6 +534,10 @@ describe('decodeImage', () => {
   });
 
   describe('HEIC native Safari path, worker fallback, and worker cancellation', () => {
+    beforeEach(() => {
+      resetHeicStateForTest();
+    });
+
     it('uses native createImageBitmap directly when browser decodes HEIC upright once', async () => {
       const heicBytes = buildMinimalHeicWithIspeIrot({
         codedWidth: 400,
@@ -706,8 +711,20 @@ describe('decodeImage', () => {
 
       expect(stages[0]).toBe('preparing');
       expect(stages).toContain('decoding');
+      expect(isHeicChunkReady()).toBe(true);
       expect(decoded.width).toBe(300);
       expect(decoded.height).toBe(400);
+
+      // Warm (second) HEIC decode in a fresh worker must not regress back to "preparing"
+      createImageBitmapSpy.mockRejectedValueOnce(new Error('Unsupported'));
+      const warmStages: string[] = [];
+      const warmDecoded = await decodeImage(new File([heicBytes], 'IMG_WARM.heic'), {
+        spawnWorker: () => fakeWorker,
+        onStage: (stage) => warmStages.push(stage),
+      });
+      expect(warmStages).toEqual(['decoding']);
+      expect(warmDecoded.width).toBe(300);
+      expect(warmDecoded.height).toBe(400);
     });
   });
 

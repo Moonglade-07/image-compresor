@@ -16,6 +16,13 @@ export function isHeicChunkReady(): boolean {
   return heicChunkReady;
 }
 
+export function resetHeicStateForTest(): void {
+  heicChunkReady = false;
+  prefetchAttempted = false;
+  prewarmedWorker?.terminate();
+  prewarmedWorker = null;
+}
+
 export type HeicDecodeStage = 'preparing' | 'decoding';
 
 export interface DecodeHeicOptions {
@@ -307,7 +314,7 @@ async function decodeHeicInWorker(
         if (data.stage === 'decoding') {
           heicChunkReady = true;
         }
-        if (!settled) {
+        if (!settled && (data.stage !== 'preparing' || !heicChunkReady)) {
           onStage?.(data.stage);
         }
         return;
