@@ -10,7 +10,6 @@ import {
   type PointerEvent,
 } from 'react';
 import {
-  DEFAULT_FRAME_WIDTH_PX,
   clampCropState,
   createDefaultCropState,
   getCropRect,
@@ -110,10 +109,10 @@ export function CropEditor({
   const wasInteractingRef = useRef(false);
   const forceImmediateRef = useRef(false);
   const prevInputsKeyRef = useRef<string | null>(null);
+  const replacedFromDecodedRef = useRef<DecodedImage | null>(null);
   const lastLiveAnnounceAtRef = useRef(0);
   const liveThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [frameWidthPx, setFrameWidthPx] = useState(DEFAULT_FRAME_WIDTH_PX);
   const [crop, setCrop] = useState<CropState>(() =>
     createDefaultCropState(decoded.width, decoded.height),
   );
@@ -128,16 +127,20 @@ export function CropEditor({
   const [lastReadyResult, setLastReadyResult] = useState<EncodeOutput | null>(
     null,
   );
+  const [encodedDecoded, setEncodedDecoded] = useState<DecodedImage | null>(null);
   const [encodedKey, setEncodedKey] = useState<string | null>(null);
   const [isEncoding, setIsEncoding] = useState(false);
   const [encodeError, setEncodeError] = useState<string | null>(null);
-  const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const [downloadUrlEntry, setDownloadUrlEntry] = useState<{
+    blob: Blob;
+    url: string;
+  } | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [retryToken, setRetryToken] = useState(0);
 
   const maxZoom = useMemo(
-    () => getMaxCropZoom(decoded.width, decoded.height, frameWidthPx),
-    [decoded.width, decoded.height, frameWidthPx],
+    () => getMaxCropZoom(decoded.width, decoded.height),
+    [decoded.width, decoded.height],
   );
   const isZoomDisabled = maxZoom <= 1;
 
@@ -195,6 +198,7 @@ export function CropEditor({
     prevInputsKeyRef.current = null;
     wasInteractingRef.current = false;
     forceImmediateRef.current = false;
+    replacedFromDecodedRef.current = null;
     pointersRef.current.clear();
 
     setIsInteracting(false);
@@ -203,6 +207,7 @@ export function CropEditor({
     setManualQuality(QUALITY_MAX);
     setLastTwoMbQuality(QUALITY_MAX);
     setLastReadyResult(null);
+    setEncodedDecoded(null);
     setEncodedKey(null);
     setIsEncoding(false);
     setEncodeError(null);
@@ -283,11 +288,6 @@ export function CropEditor({
     if (!frame) return;
 
     const updateFrameMetrics = () => {
-      const rect = frame.getBoundingClientRect();
-      if (rect.width > 0) {
-        const rounded = Math.round(rect.width);
-        setFrameWidthPx((prev) => (prev === rounded ? prev : rounded));
-      }
       drawPreview();
     };
 
@@ -345,23 +345,26 @@ export function CropEditor({
     }
   }, [currentParamsKey]);
 
-  // Pause active encode while a replacement file is decoding, and resume if cancelled
+  // Pause active encode while a replacement file is decoding, and resume only if cancelled/failed on the same photo
   const isReplacing = replaceFeedback?.kind === 'decoding';
   const prevReplacingRef = useRef(false);
   useEffect(() => {
     if (isReplacing) {
       prevReplacingRef.current = true;
+      replacedFromDecodedRef.current = decoded;
       jobSeqRef.current += 1;
       encodeSessionRef.current?.cancelActiveJob();
       setIsEncoding(false);
     } else if (prevReplacingRef.current) {
       prevReplacingRef.current = false;
-      if (encodedKey !== currentParamsKey) {
+      const samePhoto = replacedFromDecodedRef.current === decoded;
+      replacedFromDecodedRef.current = null;
+      if (samePhoto && encodedKey !== currentParamsKey) {
         forceImmediateRef.current = true;
         setRetryToken((t) => t + 1);
       }
     }
-  }, [isReplacing, encodedKey, currentParamsKey]);
+  }, [isReplacing, decoded, encodedKey, currentParamsKey]);
 
   // Gesture-end / 250ms-pause encoding scheduler
   useEffect(() => {
@@ -384,6 +387,9 @@ export function CropEditor({
 
     if (encodedKey === currentParamsKey && !forceImmediateRef.current) {
       wasInteractingRef.current = false;
+      jobSeqRef.current += 1;
+      session.cancelActiveJob();
+      setIsEncoding(false);
       return;
     }
 
@@ -470,6 +476,7 @@ export function CropEditor({
           hasReadyResultRef.current = true;
           setLastTwoMbQuality(result.twoMbQuality);
           setLastReadyResult(result);
+          setEncodedDecoded(decoded);
           setEncodedKey(resolvedKey);
           setEncodeError(null);
           setIsEncoding(false);
@@ -517,25 +524,35 @@ export function CropEditor({
     retryToken,
   ]);
 
-  // Manage exact Blob object URL lifecycle cleanly (no re-encode on Download)
+  // Manage exact Blob object URL lifecycle cleanly (paired to the exact Blob so stale URLs never render)
   const readyBlob = lastReadyResult?.blob ?? null;
   useEffect(() => {
     if (!readyBlob) {
-      setDownloadUrl(null);
+      setDownloadUrlEntry(null);
       return;
     }
     const url = URL.createObjectURL(readyBlob);
-    setDownloadUrl(url);
+    setDownloadUrlEntry({ blob: readyBlob, url });
     return () => {
       URL.revokeObjectURL(url);
     };
   }, [readyBlob]);
 
+  const downloadUrl =
+    downloadUrlEntry &&
+    lastReadyResult &&
+    downloadUrlEntry.blob === lastReadyResult.blob
+      ? downloadUrlEntry.url
+      : null;
+
   const isCurrentReady =
+    !isReplacing &&
     !isInteracting &&
     !isEncoding &&
     encodeError === null &&
     lastReadyResult !== null &&
+    downloadUrl !== null &&
+    encodedDecoded === decoded &&
     encodedKey === currentParamsKey;
 
   // Throttled aria-live output size announcements
@@ -910,11 +927,18 @@ export function CropEditor({
               </div>
             )}
 
-            {replaceFeedback?.kind === 'decoding' && (
+            {replaceFeedback?.kind === 'decoding' &&
+              replaceFeedback.stage !== 'sniffing' && (
               <div className="crop-editor__banner crop-editor__banner--decoding">
                 <div className="crop-editor__banner-row">
                   <span className="crop-editor__banner-text">
-                    Decoding <strong>{replaceFeedback.fileName}</strong>…
+                    {replaceFeedback.stage === 'preparing' ? (
+                      'Preparing HEIC support…'
+                    ) : (
+                      <>
+                        Decoding <strong>{replaceFeedback.fileName}</strong>…
+                      </>
+                    )}
                   </span>
                   {onCancelReplace && (
                     <button
@@ -929,8 +953,16 @@ export function CropEditor({
                 <div
                   className="crop-editor__progress"
                   role="progressbar"
-                  aria-label={`Decoding ${replaceFeedback.fileName}`}
-                  aria-valuetext="Decoding replacement photo"
+                  aria-label={
+                    replaceFeedback.stage === 'preparing'
+                      ? 'Preparing HEIC support'
+                      : `Decoding ${replaceFeedback.fileName}`
+                  }
+                  aria-valuetext={
+                    replaceFeedback.stage === 'preparing'
+                      ? 'Preparing HEIC support'
+                      : 'Decoding replacement photo'
+                  }
                 >
                   <div className="crop-editor__progress-bar" />
                 </div>
@@ -1195,7 +1227,7 @@ export function CropEditor({
                         : ''}
                     </span>
                   </>
-                ) : lastReadyResult ? (
+                ) : lastReadyResult && encodedDecoded === decoded ? (
                   <>
                     <span
                       className="crop-editor__stat-value crop-editor__stat-value--dimmed"
@@ -1226,7 +1258,7 @@ export function CropEditor({
               </div>
             </div>
 
-            {encodeError === null && lastReadyResult && (
+            {encodeError === null && lastReadyResult && encodedDecoded === decoded && (
               <div className="crop-editor__status-line">
                 <span>{renderStatusText(lastReadyResult)}</span>
                 {lastReadyResult.blob.size >= TARGET_MAX_BYTES && (
@@ -1262,6 +1294,7 @@ export function CropEditor({
                 className="crop-editor__download"
                 href={downloadUrl}
                 download={outputFilename}
+                tabIndex={0}
               >
                 Download {formatLabelForMime(lastReadyResult.format)} (
                 {formatFileSize(lastReadyResult.blob.size)})
@@ -1274,7 +1307,7 @@ export function CropEditor({
               >
                 {encodeError !== null
                   ? 'Download unavailable'
-                  : lastReadyResult
+                  : lastReadyResult && encodedDecoded === decoded
                     ? 'Updating…'
                     : 'Calculating…'}
               </button>

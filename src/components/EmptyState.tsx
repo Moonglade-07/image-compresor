@@ -26,6 +26,7 @@ export function EmptyState({
 
   const internalDecoder = useImageDecoder(onDecoded);
   const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [isLoadingSample, setIsLoadingSample] = useState(false);
 
   const isControlled = controlledSelectFile !== undefined;
   const feedback = isControlled
@@ -60,6 +61,30 @@ export function EmptyState({
     }
   };
 
+  const handleTrySample = async () => {
+    if (isLoadingSample || feedback?.kind === 'decoding') {
+      return;
+    }
+    setIsLoadingSample(true);
+    try {
+      const response = await fetch('/sample.jpg');
+      if (!response.ok) {
+        throw new Error(`Failed to load sample photo (${response.status})`);
+      }
+      const blob = await response.blob();
+      const sampleFile = new File([blob], 'sample.jpg', {
+        type: 'image/jpeg',
+      });
+      handleFileSelect(sampleFile);
+    } catch {
+      handleTransferMessage(
+        "Couldn't load the sample photo. Please choose a file from your device instead.",
+      );
+    } finally {
+      setIsLoadingSample(false);
+    }
+  };
+
   return (
     <main className="empty-state" aria-labelledby={headingId}>
       <div className="empty-state__container">
@@ -78,6 +103,17 @@ export function EmptyState({
             onFileSelect={handleFileSelect}
             onTransferMessage={(msg) => handleTransferMessage(msg)}
           />
+        </div>
+
+        <div className="empty-state__sample">
+          <button
+            type="button"
+            className="empty-state__sample-link"
+            onClick={() => void handleTrySample()}
+            disabled={isLoadingSample || feedback?.kind === 'decoding'}
+          >
+            Try with a sample photo
+          </button>
         </div>
 
         <p id={privacyId} className="empty-state__privacy">
@@ -125,11 +161,17 @@ export function EmptyState({
             </div>
           )}
 
-          {feedback?.kind === 'decoding' && (
+          {feedback?.kind === 'decoding' && feedback.stage !== 'sniffing' && (
             <div className="empty-state__notice empty-state__notice--decoding">
               <div className="empty-state__decoding-row">
                 <span className="empty-state__notice-text">
-                  Decoding <strong>{feedback.fileName}</strong>…
+                  {feedback.stage === 'preparing' ? (
+                    'Preparing HEIC support…'
+                  ) : (
+                    <>
+                      Decoding <strong>{feedback.fileName}</strong>…
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"
@@ -142,8 +184,16 @@ export function EmptyState({
               <div
                 className="empty-state__progress"
                 role="progressbar"
-                aria-label={`Decoding ${feedback.fileName}`}
-                aria-valuetext="Decoding photo"
+                aria-label={
+                  feedback.stage === 'preparing'
+                    ? 'Preparing HEIC support'
+                    : `Decoding ${feedback.fileName}`
+                }
+                aria-valuetext={
+                  feedback.stage === 'preparing'
+                    ? 'Preparing HEIC support'
+                    : 'Decoding photo'
+                }
               >
                 <div className="empty-state__progress-bar" />
               </div>

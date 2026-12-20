@@ -3,7 +3,6 @@ import type { ImageDimensions } from './decodeTypes';
 export const TARGET_ASPECT = 2 / 3;
 export const LOW_RES_REFERENCE_WIDTH = 1200;
 export const LOW_RES_REFERENCE_HEIGHT = 1800;
-export const DEFAULT_FRAME_WIDTH_PX = 360;
 
 export interface CropState {
   zoom: number;
@@ -49,16 +48,19 @@ export function getBaseCoverCropSize(
 }
 
 /**
- * Computes the maximum zoom allowed without upscaling source pixels beyond 1:1
- * against the displayed crop frame width.
+ * Computes the maximum zoom allowed so the 2:3 crop region stays at least as large
+ * as the target output pixel dimensions (never upscaling).
  */
 export function getMaxCropZoom(
   srcW: number,
   srcH: number,
-  frameWidthPx: number = DEFAULT_FRAME_WIDTH_PX,
+  outputWidth: number = LOW_RES_REFERENCE_WIDTH,
+  outputHeight: number = LOW_RES_REFERENCE_HEIGHT,
 ): number {
   const base = getBaseCoverCropSize(srcW, srcH);
-  return Math.max(1, base.width / Math.max(1, frameWidthPx));
+  const maxByWidth = base.width / Math.max(1, outputWidth);
+  const maxByHeight = base.height / Math.max(1, outputHeight);
+  return Math.max(1, Math.min(maxByWidth, maxByHeight));
 }
 
 export function createDefaultCropState(srcW: number, srcH: number): CropState {
@@ -143,7 +145,7 @@ export function panCropByFrameDelta(
   frameHeightPx: number,
   srcW: number,
   srcH: number,
-  maxZoom: number = getMaxCropZoom(srcW, srcH, frameWidthPx || DEFAULT_FRAME_WIDTH_PX),
+  maxZoom: number = getMaxCropZoom(srcW, srcH),
 ): CropState {
   if (frameWidthPx <= 0 || frameHeightPx <= 0) {
     return clampCropState(state, srcW, srcH, maxZoom);

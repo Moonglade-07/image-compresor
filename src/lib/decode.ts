@@ -1172,7 +1172,7 @@ export async function decodeImage(
   file: Blob,
   options: DecodeImageOptions = {},
 ): Promise<DecodedImage> {
-  const { signal, spawnWorker, timeoutMs } = options;
+  const { signal, spawnWorker, timeoutMs, onStage } = options;
 
   if (signal?.aborted) {
     throw new DecodeAbortedError();
@@ -1195,7 +1195,7 @@ export async function decodeImage(
   }
 
   if (format === 'heic') {
-    return decodeHeic(file, { signal, spawnWorker, timeoutMs });
+    return decodeHeic(file, { signal, spawnWorker, timeoutMs, onStage });
   }
 
   if (format === 'svg') {

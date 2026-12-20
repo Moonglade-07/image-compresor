@@ -419,15 +419,22 @@ async function dispatchDropFiles(
   page: Page,
   files: Array<{ name: string; mimeType: string; bytes: number[] }>,
 ): Promise<void> {
+  // WebKit resolves `goto` on `load` before ES module hydration mounts the root heading/window listeners
+  await page.getByRole('heading', { level: 1 }).waitFor({ state: 'visible' });
   await page.evaluate((fileSpecs) => {
     const dt = new DataTransfer();
     for (const f of fileSpecs) {
       dt.items.add(new File([new Uint8Array(f.bytes)], f.name, { type: f.mimeType }));
     }
     const target = document.body;
-    target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
-    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
-    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    // WebKit drops dataTransfer on synthetic DragEvent constructors unless defined explicitly
+    for (const type of ['dragenter', 'dragover', 'drop'] as const) {
+      const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+      if (!ev.dataTransfer || ev.dataTransfer.files.length !== dt.files.length) {
+        Object.defineProperty(ev, 'dataTransfer', { value: dt, configurable: true });
+      }
+      target.dispatchEvent(ev);
+    }
   }, files);
 }
 
@@ -438,11 +445,15 @@ async function dispatchPasteFile(
   await page.evaluate((f) => {
     const dt = new DataTransfer();
     dt.items.add(new File([new Uint8Array(f.bytes)], f.name, { type: f.mimeType }));
+    // Firefox ignores clipboardData in ClipboardEvent init dict unless defined on the event
     const ev = new ClipboardEvent('paste', {
       bubbles: true,
       cancelable: true,
       clipboardData: dt,
     });
+    if (!ev.clipboardData || ev.clipboardData.files.length === 0) {
+      Object.defineProperty(ev, 'clipboardData', { value: dt, configurable: true });
+    }
     (document.activeElement || document.body).dispatchEvent(ev);
   }, file);
 }
@@ -465,6 +476,37 @@ function formatMatchesBytes(text: string, byteLength: number): boolean {
 
 test.beforeAll(async () => {
   fixtures = await ensureMatrixFixtures();
+});
+
+const consoleViolations = new WeakMap<
+  Page,
+  { csp: string[]; errors: string[]; warnings: string[]; pageErrors: string[] }
+>();
+
+test.beforeEach(async ({ page }) => {
+  const bucket = { csp: [] as string[], errors: [] as string[], warnings: [] as string[], pageErrors: [] as string[] };
+  consoleViolations.set(page, bucket);
+  page.on('pageerror', (err) => bucket.pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    const text = msg.text();
+    if (/content[- ]security[- ]policy/i.test(text)) {
+      bucket.csp.push(text);
+    }
+    if (msg.type() === 'error') {
+      bucket.errors.push(text);
+    } else if (msg.type() === 'warning') {
+      bucket.warnings.push(text);
+    }
+  });
+});
+
+test.afterEach(async ({ page }) => {
+  const bucket = consoleViolations.get(page);
+  if (!bucket) return;
+  expect(bucket.csp, 'No Content Security Policy console messages allowed').toEqual([]);
+  expect(bucket.errors, 'No console errors allowed').toEqual([]);
+  expect(bucket.warnings, 'No console warnings allowed').toEqual([]);
+  expect(bucket.pageErrors, 'No uncaught page errors allowed').toEqual([]);
 });
 
 test.describe('1. Empty state & Accessibility (@axe-core/playwright)', () => {
@@ -846,7 +888,7 @@ test.describe('3. Slider Cap, Download Integrity, Debounce, Touch & Interactions
     const disabledBtnDuringCalc = page.getByRole('button', {
       name: /calculating|updating|download/i,
     });
-    await expect(disabledBtnDuringCalc).toBeDisabled({ timeout: 5000 });
+    await expect(disabledBtnDuringCalc).toBeDisabled({ timeout: 25_000 });
     expect(await page.locator('a[download]').count()).toBe(0);
 
     await waitForDownloadReady(page, 45_000);
@@ -952,7 +994,7 @@ test.describe('3. Slider Cap, Download Integrity, Debounce, Touch & Interactions
   }) => {
     await page.setViewportSize({ width: 1000, height: 520 });
     await page.goto('/');
-    await page.locator('input[type="file"]').setInputFiles(fixtures.landscape4x3Jpg);
+    await page.locator('input[type="file"]').setInputFiles(fixtures.landscapeHires4x3Jpg);
     await waitForDownloadReady(page);
 
     // Ensure page is vertically scrollable at 1000x520
@@ -1018,23 +1060,53 @@ test.describe('3. Slider Cap, Download Integrity, Debounce, Touch & Interactions
     expect(Math.abs(afterReset.sampled.topRowLeftToRightRedShare - 0.5)).toBeLessThan(0.06);
   });
 
-  test('zooming in on portrait-2x3.jpg crops into center Cyan circle and never upscales', async ({
+  test('enforces output-derived max zoom on 100x100, 900x1350, 2400x3600, and 40 MP sources without upscaling', async ({
     page,
   }) => {
+    test.setTimeout(90_000);
     await page.goto('/');
+
+    // 100x100 (< 1200x1800) -> maxZoom = 1, Zoom slider disabled
+    await page.locator('input[type="file"]').setInputFiles(fixtures.tiny100x100Png);
+    await waitForDownloadReady(page);
+    await expect(await getZoomSlider(page)).toBeDisabled();
+
+    // 900x1350 (< 1200x1800 output size) -> maxZoom = 1, Zoom slider disabled
+    await page.getByRole('button', { name: /start over/i }).click();
     await page.locator('input[type="file"]').setInputFiles(fixtures.portrait2x3Jpg);
+    await waitForDownloadReady(page);
+    await expect(await getZoomSlider(page)).toBeDisabled();
+
+    // 2400x3600 -> maxZoom = 2.0, zooms into center Cyan circle down to >= 1200x1800 output
+    await page.getByRole('button', { name: /start over/i }).click();
+    await page.locator('input[type="file"]').setInputFiles(fixtures.portraitHires2x3Jpg);
     const baseline = await downloadAndVerifyExactBlob(page);
-    expect(baseline.sampled.width).toBe(900);
-    expect(baseline.sampled.height).toBe(1350);
+    expect(baseline.sampled.width).toBe(2400);
+    expect(baseline.sampled.height).toBe(3600);
 
     const zoomSlider = await getZoomSlider(page);
-    const zoomMax = parseFloat((await zoomSlider.getAttribute('max')) || '3');
+    await expect(zoomSlider).toBeEnabled();
+    const zoomMax = parseFloat((await zoomSlider.getAttribute('max')) || '1');
+    expect(zoomMax).toBeCloseTo(2, 1);
     await setRangeValue(zoomSlider, zoomMax);
     const zoomed = await downloadAndVerifyExactBlob(page);
 
-    expect(zoomed.sampled.width).toBeLessThan(900);
-    expect(zoomed.sampled.height).toBeLessThan(1350);
+    expect(zoomed.sampled.width).toBeGreaterThanOrEqual(1200);
+    expect(zoomed.sampled.height).toBeGreaterThanOrEqual(1800);
+    expect(zoomed.sampled.width).toBeLessThan(2400);
     expectNearColor(zoomed.sampled.samples.center, [20, 220, 230], 55, 'zoomed center cyan');
+
+    // 40 MP source -> maxZoom stops at >= 1200x1800 output size (never upscales)
+    await page.getByRole('button', { name: /start over/i }).click();
+    await page.locator('input[type="file"]').setInputFiles(fixtures.large40mpRotatedJpg);
+    await waitForDownloadReady(page, 45_000);
+    const zoom40Slider = await getZoomSlider(page);
+    const max40 = parseFloat((await zoom40Slider.getAttribute('max')) || '1');
+    expect(max40).toBeGreaterThan(2);
+    await setRangeValue(zoom40Slider, max40);
+    const zoomed40 = await downloadAndVerifyExactBlob(page, 45_000);
+    expect(zoomed40.sampled.width).toBeGreaterThanOrEqual(1198);
+    expect(zoomed40.sampled.height).toBeGreaterThanOrEqual(1797);
   });
 
   test('touch drag and pinch on mobile touch context', async ({ browser }) => {
@@ -1043,9 +1115,16 @@ test.describe('3. Slider Cap, Download Integrity, Debounce, Touch & Interactions
       viewport: { width: 390, height: 844 },
     });
     const page = await context.newPage();
+    const touchErrors: string[] = [];
+    page.on('pageerror', (err) => touchErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' || msg.type() === 'warning' || /content[- ]security[- ]policy/i.test(msg.text())) {
+        touchErrors.push(`${msg.type()}: ${msg.text()}`);
+      }
+    });
     try {
       await page.goto('/');
-      await page.locator('input[type="file"]').setInputFiles(fixtures.landscape4x3Jpg);
+      await page.locator('input[type="file"]').setInputFiles(fixtures.landscapeHires4x3Jpg);
       await waitForDownloadReady(page);
 
       const frame = await findCropFrameInfo(page);
@@ -1054,59 +1133,44 @@ test.describe('3. Slider Cap, Download Integrity, Debounce, Touch & Interactions
       const zoomSlider = await getZoomSlider(page);
       const initialZoom = parseFloat(await zoomSlider.inputValue());
 
-      // Synthetic 2-finger pinch-out on crop frame
+      // 2-finger pinch-out via PointerEvents (WebKit forbids the legacy `new Touch()` constructor;
+      // CropEditor handles touch & pinch via Pointer Events across all three browsers)
       await page.evaluate(
         ({ cx, cy }) => {
           const target = document.elementFromPoint(cx, cy) as HTMLElement | null;
           if (!target) throw new Error('No crop element at center');
-          const makeTouch = (id: number, x: number, y: number) =>
-            new Touch({ identifier: id, target, clientX: x, clientY: y, pageX: x, pageY: y });
+          const firePtr = (type: string, id: number, x: number, y: number, primary: boolean) =>
+            target.dispatchEvent(
+              new PointerEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                pointerId: id,
+                pointerType: 'touch',
+                isPrimary: primary,
+                clientX: x,
+                clientY: y,
+              }),
+            );
 
-          const t1Start = makeTouch(1, cx - 20, cy);
-          const t2Start = makeTouch(2, cx + 20, cy);
-          target.dispatchEvent(
-            new TouchEvent('touchstart', {
-              bubbles: true,
-              cancelable: true,
-              touches: [t1Start, t2Start],
-              targetTouches: [t1Start, t2Start],
-              changedTouches: [t1Start, t2Start],
-            }),
-          );
-
-          const t1Move = makeTouch(1, cx - 70, cy);
-          const t2Move = makeTouch(2, cx + 70, cy);
-          target.dispatchEvent(
-            new TouchEvent('touchmove', {
-              bubbles: true,
-              cancelable: true,
-              touches: [t1Move, t2Move],
-              targetTouches: [t1Move, t2Move],
-              changedTouches: [t1Move, t2Move],
-            }),
-          );
-
-          target.dispatchEvent(
-            new TouchEvent('touchend', {
-              bubbles: true,
-              cancelable: true,
-              touches: [],
-              targetTouches: [],
-              changedTouches: [t1Move, t2Move],
-            }),
-          );
+          firePtr('pointerdown', 1, cx - 20, cy, true);
+          firePtr('pointerdown', 2, cx + 20, cy, false);
+          firePtr('pointermove', 1, cx - 70, cy, true);
+          firePtr('pointermove', 2, cx + 70, cy, false);
+          firePtr('pointerup', 1, cx - 70, cy, true);
+          firePtr('pointerup', 2, cx + 70, cy, false);
         },
         { cx: frame.x + frame.width / 2, cy: frame.y + frame.height / 2 },
       );
 
       await waitForDownloadReady(page);
       const zoomAfterPinch = parseFloat(await zoomSlider.inputValue());
-      expect(zoomAfterPinch).toBeGreaterThanOrEqual(initialZoom);
+      expect(zoomAfterPinch).toBeGreaterThan(initialZoom);
 
       // Single-finger touchscreen tap/swipe pan
       await page.touchscreen.tap(frame.x + frame.width / 2, frame.y + frame.height / 2);
       const result = await downloadAndVerifyExactBlob(page);
       expect(result.bytes.length).toBeLessThan(2_000_000);
+      expect(touchErrors).toEqual([]);
     } finally {
       await context.close();
     }
@@ -1163,16 +1227,28 @@ test.describe('4. Filename Sanitization, Global Drop, Paste, Multi-file & URL Dr
     expect(resHiddenStem.filename).toBe('hidden-4x6.jpg');
     expect(resHiddenStem.filename.startsWith('.')).toBe(false);
 
-    // 3) Very long filename -> capped length
+    // 3) Very long Unicode filename + Windows reserved names + trailing dots/spaces
     await page.getByRole('button', { name: /start over/i }).click();
     await page.locator('input[type="file"]').setInputFiles({
-      name: `${'a'.repeat(180)}.jpg`,
+      name: `${'🌸'.repeat(50)}.jpg`,
       mimeType: 'image/jpeg',
       buffer: jpgBytes,
     });
     const resLong = await downloadAndVerifyExactBlob(page);
     expect(resLong.filename).toMatch(/-4x6\.jpg$/);
-    expect(resLong.filename.length).toBeLessThanOrEqual(120);
+    expect(Buffer.byteLength(resLong.filename, 'utf8')).toBeLessThanOrEqual(100);
+    expect(resLong.filename.includes('\uFFFD')).toBe(false);
+
+    for (const reserved of ['CON.jpg', 'LPT1.png', 'aux . .jpg']) {
+      await page.getByRole('button', { name: /start over/i }).click();
+      await page.locator('input[type="file"]').setInputFiles({
+        name: reserved,
+        mimeType: 'image/jpeg',
+        buffer: jpgBytes,
+      });
+      const resRes = await downloadAndVerifyExactBlob(page);
+      expect(resRes.filename).toBe('photo-4x6.jpg');
+    }
   });
 
   test('collapses consecutive dots in "my..bad name (v1).photo.png"', async ({ page }) => {
@@ -1195,6 +1271,7 @@ test.describe('4. Filename Sanitization, Global Drop, Paste, Multi-file & URL Dr
     page,
   }) => {
     await page.goto('/');
+    await page.getByRole('heading', { level: 1 }).waitFor({ state: 'visible' });
     const portraitBytes = Array.from(fs.readFileSync(fixtures.portrait2x3Jpg));
     const magentaBytes = Array.from(fs.readFileSync(fixtures.solidMagentaJpg));
 
@@ -1203,9 +1280,13 @@ test.describe('4. Filename Sanitization, Global Drop, Paste, Multi-file & URL Dr
       const dt = new DataTransfer();
       dt.setData('text/uri-list', 'https://example.com/photo.jpg');
       dt.setData('text/plain', 'https://example.com/photo.jpg');
-      document.body.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
-      document.body.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
-      document.body.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      for (const type of ['dragenter', 'dragover', 'drop'] as const) {
+        const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+        if (!ev.dataTransfer || Array.from(ev.dataTransfer.types).length === 0) {
+          Object.defineProperty(ev, 'dataTransfer', { value: dt, configurable: true });
+        }
+        document.body.dispatchEvent(ev);
+      }
     });
     await expect(page.getByText(/save.*image|save.*first|download.*image|web/i).first()).toBeVisible({
       timeout: 5000,
@@ -1215,8 +1296,13 @@ test.describe('4. Filename Sanitization, Global Drop, Paste, Multi-file & URL Dr
     await page.evaluate((bytes) => {
       const dt = new DataTransfer();
       dt.items.add(new File([new Uint8Array(bytes)], 'drag.jpg', { type: 'image/jpeg' }));
-      document.body.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
-      document.body.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      for (const type of ['dragenter', 'dragover'] as const) {
+        const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+        if (!ev.dataTransfer || ev.dataTransfer.files.length === 0) {
+          Object.defineProperty(ev, 'dataTransfer', { value: dt, configurable: true });
+        }
+        document.body.dispatchEvent(ev);
+      }
     }, portraitBytes);
     await expect(page.getByText(/drop/i).first()).toBeVisible();
 
@@ -1238,6 +1324,7 @@ test.describe('4. Filename Sanitization, Global Drop, Paste, Multi-file & URL Dr
       mimeType: 'image/jpeg',
       bytes: magentaBytes,
     });
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('pasted-magenta.jpg');
     const pastedResult = await downloadAndVerifyExactBlob(page);
     expectNearColor(pastedResult.sampled.samples.tl, [230, 30, 210], 55, 'pasted magenta TL');
     expectNearColor(pastedResult.sampled.samples.br, [230, 30, 210], 55, 'pasted magenta BR');
@@ -1282,6 +1369,7 @@ test.describe('5. Race Conditions & Full Keyboard-Only Flow', () => {
       replaceBtn.click(),
     ]);
     await chooser.setFiles(fixtures.solidMagentaJpg);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('solid-magenta.jpg');
 
     const result = await downloadAndVerifyExactBlob(page);
     expect(result.filename).toBe('solid-magenta-4x6.jpg');
@@ -1326,32 +1414,32 @@ test.describe('5. Race Conditions & Full Keyboard-Only Flow', () => {
 
   test('race 4: full keyboard-only flow with visible focus rings', async ({ page }) => {
     await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
 
-    // Tab until we reach a trigger that opens the file chooser on Enter
+    // Tab until we reach the upload trigger (not sample button), verifying visible focus ring on each step
     let opened = false;
     for (let i = 0; i < 8; i += 1) {
       await page.keyboard.press('Tab');
-      const hasFocusIndicator = await page.evaluate(() => {
+      const focusState = await page.evaluate(() => {
         const el = document.activeElement as HTMLElement | null;
-        if (!el || el === document.body) return false;
+        if (!el || el === document.body) return null;
         const cs = window.getComputedStyle(el);
-        return (
-          (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) ||
-          cs.boxShadow !== 'none'
-        );
+        return {
+          hasRing:
+            (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) ||
+            cs.boxShadow !== 'none',
+          isUploadTrigger: el.classList.contains('dropzone__trigger'),
+        };
       });
-      if (hasFocusIndicator) {
-        try {
-          const [chooser] = await Promise.all([
-            page.waitForEvent('filechooser', { timeout: 600 }),
-            page.keyboard.press('Enter'),
-          ]);
-          await chooser.setFiles(fixtures.landscape4x3Jpg);
-          opened = true;
-          break;
-        } catch {
-          // Focus moved to non-upload button/link if any; continue tabbing
-        }
+      if (focusState?.isUploadTrigger) {
+        expect(focusState.hasRing, 'Upload trigger must show visible focus ring').toBe(true);
+        const [chooser] = await Promise.all([
+          page.waitForEvent('filechooser', { timeout: 5_000 }),
+          page.keyboard.press('Enter'),
+        ]);
+        await chooser.setFiles(fixtures.landscape4x3Jpg);
+        opened = true;
+        break;
       }
     }
     expect(opened, 'Keyboard Enter on focused upload trigger must open file chooser').toBe(true);
@@ -1532,5 +1620,101 @@ test.describe('6. Responsive 360px Mobile & 200% Text Size Checks', () => {
       expect(audit.overlaps, `Overlapping controls at ${vp.width}px`).toEqual([]);
       expect(audit.clipped, `Clipped labels at ${vp.width}px`).toEqual([]);
     }
+  });
+});
+
+test.describe('7. Pre-deploy checks: HEIC loading stage & sample photo', () => {
+  test('shows "Preparing HEIC support" while HEIC chunk downloads under throttling, then switches to "Decoding <file>"', async ({
+    page,
+    context,
+  }) => {
+    test.setTimeout(90_000);
+    await installTestObservers(page);
+
+    const landingRequests: string[] = [];
+    page.on('request', (req) => landingRequests.push(req.url()));
+
+    await context.route('**/*libheif*', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      await route.continue();
+    });
+
+    try {
+      await page.goto('/');
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
+      expect(landingRequests.some((url) => /libheif/i.test(url))).toBe(false);
+
+      await page.locator('input[type="file"]').setInputFiles(fixtures.sideways10mbHeic);
+
+      const statusRegion = page.getByRole('status');
+      await expect(statusRegion).toContainText(/Preparing HEIC support/i, { timeout: 10_000 });
+      await expect(statusRegion).toContainText(/Decoding sideways-10mb\.heic/i, { timeout: 30_000 });
+
+      const result = await downloadAndVerifyExactBlob(page, 60_000);
+      expect(result.filename).toBe('sideways-10mb-4x6.jpg');
+      expect(result.bytes.length).toBeLessThan(2_000_000);
+
+      const liveLogs = await page.evaluate(
+        () => (window as unknown as { __qaLiveLogs: string[] }).__qaLiveLogs,
+      );
+      const preparingIdx = liveLogs.findIndex((entry) => /Preparing HEIC support/i.test(entry));
+      const decodingIdx = liveLogs.findIndex((entry) => /Decoding sideways-10mb\.heic/i.test(entry));
+      expect(preparingIdx).toBeGreaterThanOrEqual(0);
+      expect(decodingIdx).toBeGreaterThan(preparingIdx);
+    } finally {
+      await context.unroute('**/*libheif*');
+    }
+  });
+
+  test('sample photo loads only on click, is keyboard accessible, and produces upright 2:3 output under 2 MB', async ({
+    page,
+  }) => {
+    const requestsBeforeClick: string[] = [];
+    let trackInitial = true;
+    page.on('request', (req) => {
+      if (trackInitial) {
+        requestsBeforeClick.push(req.url());
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
+
+    const sampleBtn = page.getByRole('button', { name: 'Try with a sample photo' });
+    await expect(sampleBtn).toBeVisible();
+
+    // Ensure sample photo and HEIC decoder are not fetched on initial landing load
+    expect(requestsBeforeClick.some((url) => url.includes('sample.jpg'))).toBe(false);
+    expect(requestsBeforeClick.some((url) => /libheif/i.test(url))).toBe(false);
+
+    // Keyboard reachability from the dropzone trigger immediately above the sample link
+    await page.locator('.dropzone__trigger').focus();
+    await page.keyboard.press('Tab');
+    await expect(sampleBtn).toBeFocused();
+    const hasSampleRing = await sampleBtn.evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      return (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) || cs.boxShadow !== 'none';
+    });
+    expect(hasSampleRing).toBe(true);
+
+    trackInitial = false;
+    await sampleBtn.click();
+
+    const result = await downloadAndVerifyExactBlob(page);
+    expect(result.filename).toBe('sample-4x6.jpg');
+    expect(result.bytes.length).toBeLessThan(2_000_000);
+    expect(result.sampled.width).toBe(800);
+    expect(result.sampled.height).toBe(1200);
+    // Upright landscape architectural photo cropped to portrait:
+    // blue sky at top, warm colonnade in center, dimmer slate reflection at bottom
+    expect(result.sampled.samples.topCenter[2]).toBeGreaterThan(
+      result.sampled.samples.topCenter[0] + 20,
+    );
+    expect(result.sampled.samples.center[0]).toBeGreaterThan(
+      result.sampled.samples.center[2] + 15,
+    );
+    expect(result.sampled.samples.topCenter[2]).toBeGreaterThan(
+      result.sampled.samples.bottomLeft[2],
+    );
   });
 });

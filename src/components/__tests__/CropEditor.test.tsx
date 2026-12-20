@@ -447,4 +447,94 @@ describe('CropEditor', () => {
       'Zoom disabled — photo is already at native resolution.',
     );
   });
+
+  it('clears "Updating…" and restores Download immediately when Reset returns to an already-encoded crop mid-encode', async () => {
+    vi.useFakeTimers();
+
+    let encodeCall = 0;
+    let resolveSecondEncode!: (out: EncodeOutput) => void;
+    vi.spyOn(encodeModule.EncodeSession.prototype, 'encode').mockImplementation(
+      () => {
+        encodeCall += 1;
+        if (encodeCall === 1) {
+          return Promise.resolve({
+            blob: new Blob([new Uint8Array(120_000)], { type: 'image/jpeg' }),
+            format: 'image/jpeg',
+            width: 800,
+            height: 1200,
+            quality: 1,
+            twoMbQuality: 1,
+            maxAllowedQuality: 1,
+            fitsAtMaxQuality: true,
+            wasResizedToFit: false,
+          });
+        }
+        return new Promise<EncodeOutput>((resolve) => {
+          resolveSecondEncode = resolve;
+        });
+      },
+    );
+
+    const file = new File([new Uint8Array(100_000)], 'landscape.jpg', {
+      type: 'image/jpeg',
+    });
+    const decoded: DecodedImage = {
+      bitmap: { width: 1800, height: 1200, close: vi.fn() } as unknown as ImageBitmap,
+      width: 1800,
+      height: 1200,
+      wasDownscaled: false,
+      originalSize: { width: 1800, height: 1200 },
+    };
+
+    await act(async () => {
+      root.render(
+        <CropEditor file={file} decoded={decoded} onStartOver={vi.fn()} />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(container.querySelector('a.crop-editor__download')).not.toBeNull();
+
+    // Pan slightly, wait past debounce so the second encode starts ("Updating…")
+    const frame = container.querySelector('.crop-editor__frame')!;
+    await act(async () => {
+      frame.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowRight',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ENCODE_PAUSE_MS + 10);
+    });
+    expect(container.querySelector('a.crop-editor__download')).toBeNull();
+    expect(container.textContent).toContain('Updating…');
+
+    // Click Reset while second encode is still pending -> returns to exact already-encoded crop
+    const resetBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Reset',
+    )!;
+    await act(async () => {
+      resetBtn.click();
+    });
+
+    expect(container.querySelector('a.crop-editor__download')).not.toBeNull();
+    expect(container.textContent).not.toContain('Updating…');
+    // Settle pending promise cleanly
+    resolveSecondEncode({
+      blob: new Blob([new Uint8Array(120_000)], { type: 'image/jpeg' }),
+      format: 'image/jpeg',
+      width: 800,
+      height: 1200,
+      quality: 1,
+      twoMbQuality: 1,
+      maxAllowedQuality: 1,
+      fitsAtMaxQuality: true,
+      wasResizedToFit: false,
+    });
+  });
 });

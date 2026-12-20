@@ -34,8 +34,24 @@ self.addEventListener('message', (event: MessageEvent<HeicWorkerRequest>) => {
     return;
   }
 
+  if (!cachedLibheif) {
+    self.postMessage({
+      type: 'heic-stage',
+      id: request.id,
+      stage: 'preparing',
+    });
+  }
+
   void handleHeicWorkerMessage(request, {
-    loadLibheif,
+    loadLibheif: async () => {
+      const lib = await loadLibheif();
+      self.postMessage({
+        type: 'heic-stage',
+        id: request.id,
+        stage: 'decoding',
+      });
+      return lib;
+    },
     createBitmap: (source, options) => createImageBitmap(source, options),
   }).then((response) => {
     if (response.type === 'heic-decoded') {
