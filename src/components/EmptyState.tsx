@@ -105,6 +105,10 @@ export function EmptyState({
           />
         </div>
 
+        <p className="empty-state__formats">
+          JPEG, PNG, WebP, HEIC and more.
+        </p>
+
         <div className="empty-state__sample">
           <button
             type="button"

@@ -58,9 +58,11 @@ describe('EmptyState', () => {
       'Drop in any photo, adjust the framing, and download it ready to use.',
     );
     expect(container.textContent).toContain('Choose a photo or drop one here');
+    expect(container.textContent).toContain('JPEG, PNG, WebP, HEIC and more.');
     expect(container.textContent).toContain(
       'Your photo never leaves your device.',
     );
+    expect(container.querySelector('.dropzone__motif-frame')).not.toBeNull();
 
     const input = container.querySelector(
       'input[type="file"]',

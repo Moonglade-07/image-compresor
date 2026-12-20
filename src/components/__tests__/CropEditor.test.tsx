@@ -111,7 +111,10 @@ describe('CropEditor', () => {
       (container.querySelector('button.crop-editor__download') as HTMLButtonElement)
         ?.disabled,
     ).toBe(true);
-    expect(container.textContent).toContain('2 MB');
+    expect(container.querySelector('[data-testid="quality-readout"]')?.textContent).toBe(
+      'Quality 100%',
+    );
+    expect(container.textContent).not.toContain('Highest quality that stays under 2 MB.');
     expect(container.textContent).toContain('Smaller');
     expect(container.textContent).toContain('Sharper');
 
@@ -189,8 +192,12 @@ describe('CropEditor', () => {
     ) as HTMLInputElement;
     expect(qualitySlider.max).toBe('0.68');
     expect(qualitySlider.value).toBe('0.68');
-    expect(container.textContent).toContain('2 MB cap · 68%');
-    expect(container.textContent).toContain('Sharper end capped at 68%');
+    expect(container.querySelector('[data-testid="quality-readout"]')?.textContent).toBe(
+      'Quality 68%',
+    );
+    expect(container.textContent).toContain('Highest quality that stays under 2 MB.');
+    expect(container.textContent).not.toContain('2 MB cap');
+    expect(container.textContent).not.toContain('Sharper (68% max)');
 
     // Move slider down to 0.50: immediately stale, disabled download, dimmed previous size + "Updating"
     await act(async () => {
@@ -201,6 +208,9 @@ describe('CropEditor', () => {
       setter?.call(qualitySlider, '0.5');
       qualitySlider.dispatchEvent(new Event('change', { bubbles: true }));
     });
+    expect(container.querySelector('[data-testid="quality-readout"]')?.textContent).toBe(
+      'Quality 50%',
+    );
 
     expect(container.querySelector('a.crop-editor__download')).toBeNull();
     expect(

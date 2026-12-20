@@ -157,6 +157,7 @@ export interface MatrixFixturePaths {
 
   // Generated in tests/e2e/.fixtures/
   large60mpJpg: string;
+  highDetail4076Jpg: string;
   animatedGif: string;
   vectorSvg: string;
   portrait2x3Jpg: string;
@@ -180,6 +181,7 @@ export function getMatrixFixturePaths(): MatrixFixturePaths {
     noiseIncompressibleJpg: path.join(PRE_GENERATED_FIXTURES_DIR, 'noise-incompressible.jpg'),
 
     large60mpJpg: path.join(MATRIX_FIXTURES_DIR, 'large-60mp.jpg'),
+    highDetail4076Jpg: path.join(MATRIX_FIXTURES_DIR, 'high-detail-4076x2717.jpg'),
     animatedGif: path.join(MATRIX_FIXTURES_DIR, 'animated.gif'),
     vectorSvg: path.join(MATRIX_FIXTURES_DIR, 'vector.svg'),
     portrait2x3Jpg: path.join(MATRIX_FIXTURES_DIR, 'portrait-2x3.jpg'),
@@ -206,6 +208,28 @@ export async function ensureMatrixFixtures(force = false): Promise<MatrixFixture
       width: 10000,
       height: 6000,
     });
+  }
+
+  if (force || !fs.existsSync(paths.highDetail4076Jpg)) {
+    const w = 4076;
+    const h = 2717;
+    const rgb = Buffer.allocUnsafe(w * h * 3);
+    let seed = 42;
+    const halfH = h * 0.45;
+    for (let y = 0; y < h; y += 1) {
+      const detail = y > halfH ? 0.55 : 0.12;
+      const blueBase = 160 - 70 * (y / h);
+      const yCos = 50 * Math.cos(y * 0.012);
+      for (let x = 0; x < w; x += 1) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const n = (((seed >>> 16) & 255) - 128) * detail;
+        const idx = (y * w + x) * 3;
+        rgb[idx] = Math.max(0, Math.min(255, Math.round(120 + 60 * Math.sin(x * 0.015) + n)));
+        rgb[idx + 1] = Math.max(0, Math.min(255, Math.round(135 + yCos + n)));
+        rgb[idx + 2] = Math.max(0, Math.min(255, Math.round(blueBase + n)));
+      }
+    }
+    encodeRgb24Image(ffmpeg, w, h, rgb, paths.highDetail4076Jpg, 'mjpeg');
   }
 
   if (force || !fs.existsSync(paths.animatedGif)) {

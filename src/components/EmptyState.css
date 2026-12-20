@@ -41,11 +41,18 @@
 }
 
 .empty-state__dropzone {
-  margin-top: clamp(1.75rem, 4.5vh, 2.75rem);
+  margin-top: clamp(1.5rem, 4vh, 2.5rem);
+}
+
+.empty-state__formats {
+  margin-top: var(--space-3);
+  font-size: var(--text-caption);
+  line-height: var(--leading-snug);
+  color: var(--color-ink-muted);
 }
 
 .empty-state__sample {
-  margin-top: var(--space-3);
+  margin-top: var(--space-1);
 }
 
 .empty-state__sample-link {

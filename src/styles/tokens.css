@@ -17,10 +17,11 @@
   --color-error-surface: #f6ebe8;
   --color-error-border: #d9b8b1;
 
-  /* Hairline borders */
+  /* Hairline borders & high-contrast slider track (>= 3.3:1 on paper/surface) */
   --color-border: #dcd6ca;
   --color-border-strong: #bdb4a4;
   --color-border-accent: #944a34;
+  --color-track: #8b8479;
 
   /* Self-hosted typography via @fontsource-variable */
   --font-serif: 'Fraunces Variable', Georgia, 'Times New Roman', serif;
@@ -53,7 +54,7 @@
   --space-12: 3rem;
 
   /* Layout & geometry */
-  --container-max-width: 42rem;
+  --container-max-width: 52rem;
   --page-padding-x: clamp(1.25rem, 5vw, 3rem);
   --page-padding-y: clamp(2rem, 7vh, 5rem);
   --dropzone-min-height: clamp(15.5rem, 42vh, 22rem);

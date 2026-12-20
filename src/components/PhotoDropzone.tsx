@@ -63,8 +63,8 @@ export function PhotoDropzone({
 
   const openFilePicker = () => {
     if (!disabled) {
-      prefetchHeicDecoder();
       inputRef.current?.click();
+      prefetchHeicDecoder();
     }
   };
 
@@ -144,6 +144,7 @@ export function PhotoDropzone({
       onDrop={handleDrop}
       onPaste={handlePaste}
     >
+      <div className="dropzone__motif-frame" aria-hidden="true" />
       <button
         type="button"
         className="dropzone__trigger"
@@ -158,17 +159,17 @@ export function PhotoDropzone({
           aria-hidden="true"
         >
           <rect
-            x="5.5"
-            y="8.5"
-            width="29"
-            height="23"
-            rx="2.5"
+            x="11"
+            y="6.5"
+            width="18"
+            height="27"
+            rx="1.5"
             stroke="currentColor"
             strokeWidth="1.25"
           />
-          <circle cx="13.5" cy="16" r="2" fill="var(--color-accent)" />
+          <circle cx="16.5" cy="14" r="1.75" fill="var(--color-accent)" />
           <path
-            d="M7.5 27.5L15.5 20L21.5 25.5L26 21.5L32.5 27.5"
+            d="M12.5 28L17.5 22L21.5 26L24.5 22.5L27.5 28"
             stroke="currentColor"
             strokeWidth="1.25"
             strokeLinecap="round"

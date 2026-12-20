@@ -66,10 +66,13 @@ describe('runEncodeSearch', () => {
     expect(result.fitsAtMaxQuality).toBe(false);
     expect(result.wasResizedToFit).toBe(false);
     expect(result.blob.size).toBeLessThan(TARGET_MAX_BYTES);
-    expect(result.quality).toBeGreaterThanOrEqual(0.6);
-    expect(result.quality).toBeLessThan(0.7);
-    // 1.0 probe + 0.4 floor probe + 8 binary search probes = 10 probes
-    expect(probedQualities.length).toBe(10);
+    expect(result.quality).toBe(0.65);
+    // Next 1% step up exceeds 2 MB
+    expect(500_000 + Math.pow(result.quality + 0.01, 2) * 3_500_000).toBeGreaterThanOrEqual(
+      TARGET_MAX_BYTES,
+    );
+    expect(probedQualities.length).toBeLessThanOrEqual(10);
+    expect(probedQualities.length).toBeGreaterThanOrEqual(6);
   });
 
   it('steps dimensions down while maintaining exact 2:3 integer dimensions if quality floor 0.4 exceeds 2 MB', async () => {

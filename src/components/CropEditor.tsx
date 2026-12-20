@@ -796,6 +796,27 @@ export function CropEditor({
       : effectiveManualQuality;
 
   const isQualityCappedBelowMax = capQuality < QUALITY_MAX - 1e-6;
+  const effectiveZoomMax = isZoomDisabled ? 1 : maxZoom;
+  const displayedZoom = Math.min(crop.zoom, effectiveZoomMax);
+  const zoomProgressPct =
+    effectiveZoomMax > 1
+      ? Math.min(
+          100,
+          Math.max(0, ((displayedZoom - 1) / (effectiveZoomMax - 1)) * 100),
+        )
+      : 0;
+  const qualitySpan = capQuality - QUALITY_SLIDER_MIN;
+  const qualityProgressPct =
+    qualitySpan > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            ((displayedSliderQuality - QUALITY_SLIDER_MIN) / qualitySpan) * 100,
+          ),
+        )
+      : 0;
+
   const downscaledMegapixels = (
     (decoded.width * decoded.height) /
     1_000_000
@@ -815,27 +836,23 @@ export function CropEditor({
     return ratio <= 0 ? `-${pct}%` : `+${pct}%`;
   };
 
-  const renderStatusText = (result: EncodeOutput) => {
-    if (result.fitsAtMaxQuality) {
-      return 'Fits under 2 MB at max quality — nothing is lost.';
-    }
-    const qPct = Math.round(result.quality * 100);
-    const capPct = Math.round(capQuality * 100);
-    if (result.wasResizedToFit) {
-      return isQualityCappedBelowMax
-        ? `Dimensions stepped down to ${result.width} × ${result.height} at ${qPct}% quality (2 MB cap ${capPct}%).`
-        : `Dimensions stepped down to ${result.width} × ${result.height} at ${qPct}% quality to fit under 2 MB.`;
-    }
+  const renderStatusText = (result: EncodeOutput): string | null => {
     if (result.blob.size >= TARGET_MAX_BYTES) {
       return `Above 2 MB (${formatFileSize(result.blob.size)}).`;
     }
-    if (isQualityCappedBelowMax) {
-      return mode === 'manual' && qPct < capPct
-        ? `${qPct}% quality — capped at ${capPct}% to stay under 2 MB.`
-        : `Optimized to fit under 2 MB at ${qPct}% quality (2 MB limit).`;
+    if (result.wasResizedToFit) {
+      return `Dimensions stepped down to ${result.width} × ${result.height} to stay under 2 MB.`;
     }
-    return `${qPct}% quality — fits under 2 MB.`;
+    if (result.fitsAtMaxQuality) {
+      return 'Fits under 2 MB at max quality — nothing is lost.';
+    }
+    return null;
   };
+
+  const statusText =
+    encodeError === null && lastReadyResult && encodedDecoded === decoded
+      ? renderStatusText(lastReadyResult)
+      : null;
 
   return (
     <main className="crop-editor" aria-labelledby={headingId}>
@@ -1026,6 +1043,12 @@ export function CropEditor({
                 <span className="crop-editor__guide-h crop-editor__guide-h--1" />
                 <span className="crop-editor__guide-h crop-editor__guide-h--2" />
               </div>
+              <div className="crop-editor__corners" aria-hidden="true">
+                <span className="crop-editor__corner crop-editor__corner--tl" />
+                <span className="crop-editor__corner crop-editor__corner--tr" />
+                <span className="crop-editor__corner crop-editor__corner--bl" />
+                <span className="crop-editor__corner crop-editor__corner--br" />
+              </div>
             </div>
 
             <div className="crop-editor__frame-controls">
@@ -1035,31 +1058,41 @@ export function CropEditor({
               >
                 Zoom
               </label>
-              <input
-                id={zoomSliderId}
-                type="range"
-                className="crop-editor__slider"
-                min={1}
-                max={isZoomDisabled ? 1 : maxZoom}
-                step={maxZoom < 1.2 ? 0.01 : 0.05}
-                value={Math.min(crop.zoom, isZoomDisabled ? 1 : maxZoom)}
-                disabled={isZoomDisabled}
-                aria-label="Zoom"
-                onChange={(e) => {
-                  const nextZoom = Number(e.target.value);
-                  setCrop((prev) =>
-                    zoomCropAroundPoint(
-                      prev,
-                      nextZoom,
-                      0.5,
-                      0.5,
-                      decoded.width,
-                      decoded.height,
-                      maxZoom,
-                    ),
-                  );
-                }}
-              />
+              <div
+                className={`crop-editor__slider-wrap crop-editor__slider-wrap--zoom${isZoomDisabled ? ' crop-editor__slider-wrap--disabled' : ''}`}
+              >
+                <div className="crop-editor__slider-track" aria-hidden="true">
+                  <div
+                    className="crop-editor__slider-fill"
+                    style={{ width: `${zoomProgressPct}%` }}
+                  />
+                </div>
+                <input
+                  id={zoomSliderId}
+                  type="range"
+                  className="crop-editor__slider"
+                  min={1}
+                  max={effectiveZoomMax}
+                  step={maxZoom < 1.2 ? 0.01 : 0.05}
+                  value={displayedZoom}
+                  disabled={isZoomDisabled}
+                  aria-label="Zoom"
+                  onChange={(e) => {
+                    const nextZoom = Number(e.target.value);
+                    setCrop((prev) =>
+                      zoomCropAroundPoint(
+                        prev,
+                        nextZoom,
+                        0.5,
+                        0.5,
+                        decoded.width,
+                        decoded.height,
+                        maxZoom,
+                      ),
+                    );
+                  }}
+                />
+              </div>
               <span className="crop-editor__zoom-value">
                 {crop.zoom.toFixed(1)}×
               </span>
@@ -1127,26 +1160,30 @@ export function CropEditor({
             </div>
 
             <div className="crop-editor__section">
-              <label
-                htmlFor={qualitySliderId}
-                className="crop-editor__section-label"
-              >
-                Smaller to Sharper
-              </label>
-
-              <div className="crop-editor__quality-track">
-                <div
-                  className="crop-editor__marker crop-editor__marker--cap"
-                  aria-hidden="true"
+              <div className="crop-editor__quality-header">
+                <label
+                  htmlFor={qualitySliderId}
+                  className="crop-editor__section-label"
                 >
-                  <span className="crop-editor__marker-label">
-                    {isQualityCappedBelowMax
-                      ? `2 MB cap · ${Math.round(capQuality * 100)}%`
-                      : '2 MB max'}
-                  </span>
-                  <span className="crop-editor__marker-tick" />
-                </div>
+                  Smaller to Sharper
+                </label>
+                <span
+                  className="crop-editor__quality-readout"
+                  data-testid="quality-readout"
+                >
+                  Quality {Math.round(displayedSliderQuality * 100)}%
+                </span>
+              </div>
 
+              <div
+                className={`crop-editor__slider-wrap${capQuality <= QUALITY_SLIDER_MIN ? ' crop-editor__slider-wrap--disabled' : ''}`}
+              >
+                <div className="crop-editor__slider-track" aria-hidden="true">
+                  <div
+                    className="crop-editor__slider-fill"
+                    style={{ width: `${qualityProgressPct}%` }}
+                  />
+                </div>
                 <input
                   id={qualitySliderId}
                   type="range"
@@ -1174,17 +1211,12 @@ export function CropEditor({
 
               <div className="crop-editor__quality-ends" aria-hidden="true">
                 <span>Smaller</span>
-                <span>
-                  {isQualityCappedBelowMax
-                    ? `Sharper (${Math.round(capQuality * 100)}% max)`
-                    : 'Sharper'}
-                </span>
+                <span>Sharper</span>
               </div>
 
               {isQualityCappedBelowMax && (
                 <p id={qualityNoteId} className="crop-editor__quality-cap-note">
-                  Sharper end capped at {Math.round(capQuality * 100)}% so export
-                  stays under 2 MB.
+                  Highest quality that stays under 2 MB.
                 </p>
               )}
             </div>
@@ -1258,9 +1290,9 @@ export function CropEditor({
               </div>
             </div>
 
-            {encodeError === null && lastReadyResult && encodedDecoded === decoded && (
+            {statusText !== null && lastReadyResult && (
               <div className="crop-editor__status-line">
-                <span>{renderStatusText(lastReadyResult)}</span>
+                <span>{statusText}</span>
                 {lastReadyResult.blob.size >= TARGET_MAX_BYTES && (
                   <button
                     type="button"

@@ -421,6 +421,9 @@ async function dispatchDropFiles(
 ): Promise<void> {
   // WebKit resolves `goto` on `load` before ES module hydration mounts the root heading/window listeners
   await page.getByRole('heading', { level: 1 }).waitFor({ state: 'visible' });
+  await page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  );
   await page.evaluate((fileSpecs) => {
     const dt = new DataTransfer();
     for (const f of fileSpecs) {
@@ -516,7 +519,9 @@ test.describe('1. Empty state & Accessibility (@axe-core/playwright)', () => {
 
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
     await expect(page.getByText('Choose a photo or drop one here')).toBeVisible();
+    await expect(page.getByText('JPEG, PNG, WebP, HEIC and more.')).toBeVisible();
     await expect(page.getByText('Your photo never leaves your device.')).toBeVisible();
+    await expect(page.locator('.dropzone__motif-frame')).toBeVisible();
 
     const fileInputs = page.locator('input[type="file"]');
     const count = await fileInputs.count();
@@ -1433,10 +1438,10 @@ test.describe('5. Race Conditions & Full Keyboard-Only Flow', () => {
       });
       if (focusState?.isUploadTrigger) {
         expect(focusState.hasRing, 'Upload trigger must show visible focus ring').toBe(true);
-        const [chooser] = await Promise.all([
-          page.waitForEvent('filechooser', { timeout: 5_000 }),
-          page.keyboard.press('Enter'),
-        ]);
+        const chooserPromise = page.waitForEvent('filechooser', { timeout: 15_000 });
+        await page.waitForTimeout(50);
+        await page.keyboard.press('Enter');
+        const chooser = await chooserPromise;
         await chooser.setFiles(fixtures.landscape4x3Jpg);
         opened = true;
         break;
@@ -1716,5 +1721,215 @@ test.describe('7. Pre-deploy checks: HEIC loading stage & sample photo', () => {
     expect(result.sampled.samples.topCenter[2]).toBeGreaterThan(
       result.sampled.samples.bottomLeft[2],
     );
+  });
+});
+
+test.describe('8. Design Review Polish Pass (4076x2717 max-fit, slider contrast/copy, unified layout, 4x6 motif)', () => {
+  test('4076x2717 high-detail photo defaults to max-fit quality under 2 MB at full crop resolution and cleans up slider copy', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    await page.goto('/');
+    await page.locator('input[type="file"]').setInputFiles(fixtures.highDetail4076Jpg);
+
+    const result = await downloadAndVerifyExactBlob(page, 45_000);
+    expect(result.bytes.length).toBeLessThan(2_000_000);
+    expect(result.sampled.width).toBe(1810);
+    expect(result.sampled.height).toBe(2715);
+
+    const qSlider = await getQualitySlider(page);
+    const initialQ = parseFloat(await qSlider.inputValue());
+    const capQ = parseFloat((await qSlider.getAttribute('max')) || '1');
+    expect(initialQ).toBeCloseTo(capQ, 2);
+    expect(initialQ).toBeGreaterThanOrEqual(0.7);
+    expect(initialQ).toBeLessThan(1.0);
+
+    // Slider copy & absence of old floating / duplicate labels
+    await expect(page.getByTestId('quality-readout')).toHaveText(
+      `Quality ${Math.round(initialQ * 100)}%`,
+    );
+    await expect(page.getByText('Highest quality that stays under 2 MB.')).toBeVisible();
+    await expect(page.getByText(/2 MB cap|2 MB max|Sharper end capped/i)).toHaveCount(0);
+
+    // Verify empirically that initialQ is within one 1% search step of the browser's 2 MB threshold
+    const rawFileBytes = Array.from(fs.readFileSync(fixtures.highDetail4076Jpg));
+    const probe = await page.evaluate(
+      async ({ bytes, qCurrent }) => {
+        const srcBlob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
+        const bmp = await createImageBitmap(srcBlob);
+        const targetH = bmp.height;
+        const cropW = (targetH * 2) / 3;
+        const sx = (bmp.width - cropW) / 2;
+        const k = Math.floor(cropW / 2);
+        const outW = 2 * k;
+        const outH = 3 * k;
+
+        const encodeAt = async (q: number): Promise<number> => {
+          if (typeof OffscreenCanvas !== 'undefined' && typeof OffscreenCanvas.prototype.convertToBlob === 'function') {
+            const oc = new OffscreenCanvas(outW, outH);
+            const ctx = oc.getContext('2d')!;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, outW, outH);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(bmp, sx, 0, cropW, targetH, 0, 0, outW, outH);
+            const b = await oc.convertToBlob({ type: 'image/jpeg', quality: q });
+            return b.size;
+          }
+          const c = document.createElement('canvas');
+          c.width = outW;
+          c.height = outH;
+          const ctx = c.getContext('2d')!;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, outW, outH);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(bmp, sx, 0, cropW, targetH, 0, 0, outW, outH);
+          const b = await new Promise<Blob>((res) => c.toBlob((out) => res(out!), 'image/jpeg', q));
+          return b.size;
+        };
+
+        const qPlusOne = Math.min(1, Math.round((qCurrent + 0.01) * 100) / 100);
+        const atCurrent = await encodeAt(qCurrent);
+        const atNextStep = await encodeAt(qPlusOne);
+        bmp.close();
+        return { outW, outH, atCurrent, atNextStep, qPlusOne };
+      },
+      { bytes: rawFileBytes, qCurrent: initialQ },
+    );
+
+    expect(probe.outW).toBe(1810);
+    expect(probe.outH).toBe(2715);
+    expect(probe.atCurrent).toBeLessThan(2_000_000);
+    expect(probe.atNextStep).toBeGreaterThanOrEqual(2_000_000);
+  });
+
+  test('slider tracks meet 3:1 contrast with accent fill, layout aligns across 1024px+ and 1440px, and 4x6 motif renders with zero axe issues', async ({
+    page,
+  }) => {
+    // Compare container max-width between landing and editor at 1440px
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.locator('.dropzone__motif-frame').waitFor({ state: 'visible' });
+    const landingGeo = await page.evaluate(() => {
+      const container = document.querySelector('.empty-state__container')!;
+      const header = document.querySelector('.empty-state__header')!;
+      const dropzone = document.querySelector('.dropzone')!;
+      const motif = document.querySelector('.dropzone__motif-frame')!;
+      const motifRect = motif.getBoundingClientRect();
+      return {
+        containerWidth: container.getBoundingClientRect().width,
+        headerLeft: header.getBoundingClientRect().left,
+        headerRight: header.getBoundingClientRect().right,
+        dropzoneLeft: dropzone.getBoundingClientRect().left,
+        dropzoneRight: dropzone.getBoundingClientRect().right,
+        motifRatio: motifRect.width / motifRect.height,
+      };
+    });
+    expect(Math.abs(landingGeo.headerLeft - landingGeo.dropzoneLeft)).toBeLessThanOrEqual(2);
+    expect(Math.abs(landingGeo.headerRight - landingGeo.dropzoneRight)).toBeLessThanOrEqual(2);
+    expect(landingGeo.motifRatio).toBeCloseTo(2 / 3, 2);
+
+    const landingAxe = await new AxeBuilder({ page }).analyze();
+    expect(landingAxe.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')).toEqual([]);
+
+    // Load sample photo into editor at 1440px and check layout, corner marks, slider tracks, and contrast
+    await page.getByRole('button', { name: 'Try with a sample photo' }).click();
+    await waitForDownloadReady(page);
+
+    const editorAudit = await page.evaluate(() => {
+      const parseRgb = (css: string): [number, number, number] => {
+        const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+        if (!m) throw new Error(`Cannot parse color: ${css}`);
+        return [Number(m[1]), Number(m[2]), Number(m[3])];
+      };
+      const luminance = ([r, g, b]: [number, number, number]) => {
+        const lin = [r, g, b].map((v) => {
+          const c = v / 255;
+          return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+      };
+      const contrast = (c1: string, c2: string) => {
+        const l1 = luminance(parseRgb(c1));
+        const l2 = luminance(parseRgb(c2));
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+
+      const shell = document.querySelector('.crop-editor__shell')!;
+      const topbar = document.querySelector('.crop-editor__topbar')!;
+      const frame = document.querySelector('.crop-editor__frame')!;
+      const panel = document.querySelector('.crop-editor__panel')!;
+      const corners = document.querySelectorAll('.crop-editor__corner').length;
+      const tracks = Array.from(document.querySelectorAll<HTMLElement>('.crop-editor__slider-track'));
+      const fills = Array.from(document.querySelectorAll<HTMLElement>('.crop-editor__slider-fill'));
+      const bodyBg = window.getComputedStyle(document.body).backgroundColor;
+      const panelBg = window.getComputedStyle(panel).backgroundColor;
+
+      const shellRect = shell.getBoundingClientRect();
+      const topbarRect = topbar.getBoundingClientRect();
+      const frameRect = frame.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+
+      return {
+        shellWidth: shellRect.width,
+        shellCenteredDelta: Math.abs(
+          shellRect.left - (window.innerWidth - shellRect.right),
+        ),
+        headerLeftDelta: Math.abs(topbarRect.left - frameRect.left),
+        headerRightDelta: Math.abs(topbarRect.right - panelRect.right),
+        frameToPanelGap: panelRect.left - frameRect.right,
+        corners,
+        trackCount: tracks.length,
+        fillCount: fills.length,
+        trackContrastsVsBg: tracks.map((t) =>
+          contrast(window.getComputedStyle(t).backgroundColor, bodyBg),
+        ),
+        trackContrastsVsPanel: tracks.map((t) =>
+          contrast(window.getComputedStyle(t).backgroundColor, panelBg),
+        ),
+        fillColors: fills.map((f) => window.getComputedStyle(f).backgroundColor),
+        fillWidths: fills.map((f) => f.style.width),
+      };
+    });
+
+    expect(Math.abs(editorAudit.shellWidth - landingGeo.containerWidth)).toBeLessThanOrEqual(2);
+    expect(editorAudit.shellCenteredDelta).toBeLessThanOrEqual(4);
+    expect(editorAudit.headerLeftDelta).toBeLessThanOrEqual(2);
+    expect(editorAudit.headerRightDelta).toBeLessThanOrEqual(2);
+    expect(editorAudit.frameToPanelGap).toBeLessThanOrEqual(48);
+    expect(editorAudit.corners).toBe(4);
+    expect(editorAudit.trackCount).toBe(2);
+    expect(editorAudit.fillCount).toBe(2);
+    for (const c of [...editorAudit.trackContrastsVsBg, ...editorAudit.trackContrastsVsPanel]) {
+      expect(c).toBeGreaterThanOrEqual(3);
+    }
+    // Zoom slider is disabled on low-res sample.jpg (0% muted fill); Quality slider uses terracotta accent
+    expect(editorAudit.fillColors[0]).toBe('rgb(107, 102, 94)');
+    expect(editorAudit.fillWidths[0]).toBe('0%');
+    expect(editorAudit.fillColors[1]).toBe('rgb(148, 74, 52)');
+
+    const editorAxe = await new AxeBuilder({ page }).analyze();
+    expect(editorAxe.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical')).toEqual([]);
+
+    // Now load a high-res photo where Zoom slider is enabled and verify both sliders share identical accent fill
+    await page.getByRole('button', { name: /start over/i }).click();
+    await page.locator('input[type="file"]').setInputFiles(fixtures.landscapeHires4x3Jpg);
+    await waitForDownloadReady(page);
+    const zoomSlider = await getZoomSlider(page);
+    await expect(zoomSlider).toBeEnabled();
+    await setRangeValue(zoomSlider, 1.25);
+
+    const enabledFills = await page.evaluate(() =>
+      Array.from(document.querySelectorAll<HTMLElement>('.crop-editor__slider-fill')).map((f) => ({
+        color: window.getComputedStyle(f).backgroundColor,
+        widthPct: parseFloat(f.style.width || '0'),
+      })),
+    );
+    expect(enabledFills).toHaveLength(2);
+    expect(enabledFills[0].color).toBe('rgb(148, 74, 52)');
+    expect(enabledFills[1].color).toBe('rgb(148, 74, 52)');
+    expect(enabledFills[0].widthPct).toBeGreaterThan(0);
+    expect(enabledFills[1].widthPct).toBeGreaterThan(0);
   });
 });

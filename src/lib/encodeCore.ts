@@ -122,9 +122,8 @@ function clampQuality(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function floorQualityStep(quality: number): number {
-  // Floor to 0.01 slider step so quantized quality never rounds UP past 2 MB
-  return Math.floor(quality * 100 + 1e-9) / 100;
+function toPercentStep(quality: number): number {
+  return Math.round(quality * 100);
 }
 
 function isValidFitDimensions(
@@ -143,6 +142,11 @@ function isValidFitDimensions(
   );
 }
 
+/**
+ * Binary-searches whole 1% slider steps inside [lowStart, highStart] so the
+ * returned Blob is encoded at the exact returned quality and quality + 0.01
+ * exceeds TARGET_MAX_BYTES.
+ */
 async function binarySearchUnderLimit(
   surface: CanvasSurface,
   lowStart: number,
@@ -150,29 +154,29 @@ async function binarySearchUnderLimit(
   highStart: number,
   isCancelled: () => boolean,
 ): Promise<{ blob: Blob; quality: number }> {
-  let low = lowStart;
-  let high = highStart;
+  let lowPct = toPercentStep(lowStart);
+  let highPct = Math.min(99, Math.max(lowPct, toPercentStep(highStart)));
   let bestBlob = lowBlob;
-  let bestQuality = lowStart;
+  let bestPct = lowPct;
 
-  for (let i = 0; i < BINARY_SEARCH_ITERATIONS; i += 1) {
+  for (let i = 0; i < BINARY_SEARCH_ITERATIONS && lowPct < highPct; i += 1) {
     assertNotCancelled(isCancelled);
-    const mid = (low + high) / 2;
-    const candidate = await surface.encode(mid);
+    const midPct = Math.ceil((lowPct + highPct) / 2);
+    const candidate = await surface.encode(midPct / 100);
     assertNotCancelled(isCancelled);
 
     if (candidate.size < TARGET_MAX_BYTES) {
       bestBlob = candidate;
-      bestQuality = mid;
-      low = mid;
+      bestPct = midPct;
+      lowPct = midPct;
     } else {
-      high = mid;
+      highPct = midPct - 1;
     }
   }
 
   return {
     blob: bestBlob,
-    quality: floorQualityStep(bestQuality),
+    quality: bestPct / 100,
   };
 }
 
@@ -270,7 +274,7 @@ async function runAutoFitSearch(
         surface,
         QUALITY_FLOOR,
         floorBlob,
-        QUALITY_MAX,
+        0.99,
         isCancelled,
       );
 
