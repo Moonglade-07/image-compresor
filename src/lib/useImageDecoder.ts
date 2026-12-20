@@ -9,7 +9,11 @@ import {
 import { isHeicChunkReady } from './heic';
 
 export type DecodeFeedback =
-  | { kind: 'decoding'; fileName: string; stage?: 'preparing' | 'decoding' }
+  | {
+      kind: 'decoding';
+      fileName: string;
+      stage?: 'sniffing' | 'preparing' | 'decoding';
+    }
   | { kind: 'decoded'; fileName: string; decoded: DecodedImage }
   | { kind: 'error'; message: string; file: File }
   | null;
@@ -66,6 +70,8 @@ export function useImageDecoder(
         file.size >= 12 &&
         typeof file.slice === 'function'
       ) {
+        // Mark decoding synchronously so any active editor locks Download immediately without flashing "Decoding" before "Preparing".
+        setFeedback({ kind: 'decoding', fileName, stage: 'sniffing' });
         try {
           const head = new Uint8Array(await file.slice(0, 256).arrayBuffer());
           if (controller.signal.aborted || requestId !== requestIdRef.current) {

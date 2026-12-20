@@ -927,7 +927,8 @@ export function CropEditor({
               </div>
             )}
 
-            {replaceFeedback?.kind === 'decoding' && (
+            {replaceFeedback?.kind === 'decoding' &&
+              replaceFeedback.stage !== 'sniffing' && (
               <div className="crop-editor__banner crop-editor__banner--decoding">
                 <div className="crop-editor__banner-row">
                   <span className="crop-editor__banner-text">

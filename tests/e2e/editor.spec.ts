@@ -1324,6 +1324,7 @@ test.describe('4. Filename Sanitization, Global Drop, Paste, Multi-file & URL Dr
       mimeType: 'image/jpeg',
       bytes: magentaBytes,
     });
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('pasted-magenta.jpg');
     const pastedResult = await downloadAndVerifyExactBlob(page);
     expectNearColor(pastedResult.sampled.samples.tl, [230, 30, 210], 55, 'pasted magenta TL');
     expectNearColor(pastedResult.sampled.samples.br, [230, 30, 210], 55, 'pasted magenta BR');
@@ -1368,6 +1369,7 @@ test.describe('5. Race Conditions & Full Keyboard-Only Flow', () => {
       replaceBtn.click(),
     ]);
     await chooser.setFiles(fixtures.solidMagentaJpg);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('solid-magenta.jpg');
 
     const result = await downloadAndVerifyExactBlob(page);
     expect(result.filename).toBe('solid-magenta-4x6.jpg');

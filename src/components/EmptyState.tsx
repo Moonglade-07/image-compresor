@@ -161,7 +161,7 @@ export function EmptyState({
             </div>
           )}
 
-          {feedback?.kind === 'decoding' && (
+          {feedback?.kind === 'decoding' && feedback.stage !== 'sniffing' && (
             <div className="empty-state__notice empty-state__notice--decoding">
               <div className="empty-state__decoding-row">
                 <span className="empty-state__notice-text">
