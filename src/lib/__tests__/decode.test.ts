@@ -650,6 +650,65 @@ describe('decodeImage', () => {
       });
       expect(terminateSpy).toHaveBeenCalledTimes(1);
     });
+
+    it('emits preparing then decoding stages via onStage when worker downloads libheif', async () => {
+      const heicBytes = buildMinimalHeicWithIspeIrot({
+        codedWidth: 400,
+        codedHeight: 300,
+        irotCode: 3,
+      });
+      // Simulate browser lacking native HEIC support so worker path executes
+      createImageBitmapSpy.mockRejectedValueOnce(new Error('Unsupported'));
+
+      const listeners = new Map<string, Set<(event: unknown) => void>>();
+      const terminateSpy = vi.fn();
+      const postMessageSpy = vi.fn((req: { id: string }) => {
+        queueMicrotask(() => {
+          listeners.get('message')?.forEach((fn) =>
+            fn({ data: { type: 'heic-stage', id: req.id, stage: 'preparing' } }),
+          );
+          listeners.get('message')?.forEach((fn) =>
+            fn({ data: { type: 'heic-stage', id: req.id, stage: 'decoding' } }),
+          );
+          listeners.get('message')?.forEach((fn) =>
+            fn({
+              data: {
+                type: 'heic-decoded',
+                id: req.id,
+                bitmap: makeMockBitmap(300, 400),
+                width: 300,
+                height: 400,
+                wasDownscaled: false,
+                originalSize: { width: 300, height: 400 },
+              },
+            }),
+          );
+        });
+      });
+
+      const fakeWorker = {
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn);
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          listeners.get(type)?.delete(fn);
+        },
+        postMessage: postMessageSpy,
+        terminate: terminateSpy,
+      } as unknown as Worker;
+
+      const stages: string[] = [];
+      const decoded = await decodeImage(new File([heicBytes], 'IMG_STAGE.heic'), {
+        spawnWorker: () => fakeWorker,
+        onStage: (stage) => stages.push(stage),
+      });
+
+      expect(stages[0]).toBe('preparing');
+      expect(stages).toContain('decoding');
+      expect(decoded.width).toBe(300);
+      expect(decoded.height).toBe(400);
+    });
   });
 
   describe('GIF & SVG', () => {

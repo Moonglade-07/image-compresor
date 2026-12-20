@@ -12,15 +12,23 @@ import type { HeicWorkerRequest, HeicWorkerResponse } from './workerTypes';
 
 export const HEIC_WORKER_TIMEOUT_MS = 60_000;
 
+export function isHeicChunkReady(): boolean {
+  return heicChunkReady;
+}
+
+export type HeicDecodeStage = 'preparing' | 'decoding';
+
 export interface DecodeHeicOptions {
   signal?: AbortSignal;
   spawnWorker?: () => Worker;
   timeoutMs?: number;
+  onStage?: (stage: HeicDecodeStage) => void;
 }
 
 let workerRequestCounter = 0;
 let prefetchAttempted = false;
 let prewarmedWorker: Worker | null = null;
+let heicChunkReady = false;
 
 function defaultSpawnHeicWorker(): Worker {
   return new Worker(new URL('../workers/heic.worker.ts', import.meta.url), {
@@ -42,6 +50,7 @@ export function prefetchHeicDecoder(): void {
     prewarmedWorker = worker;
     const handlePreloaded = (event: MessageEvent<HeicWorkerResponse>) => {
       if (event.data?.type === 'heic-preloaded') {
+        heicChunkReady = true;
         worker.removeEventListener('message', handlePreloaded);
         if (prewarmedWorker === worker) {
           prewarmedWorker = null;
@@ -228,6 +237,7 @@ async function decodeHeicInWorker(
   signal?: AbortSignal,
   spawnWorker?: () => Worker,
   timeoutMs: number = HEIC_WORKER_TIMEOUT_MS,
+  onStage?: (stage: HeicDecodeStage) => void,
 ): Promise<DecodedImage> {
   if (signal?.aborted) {
     throw new DecodeAbortedError();
@@ -237,6 +247,10 @@ async function decodeHeicInWorker(
     throw new CorruptImageError(
       'This browser does not support Web Workers needed to decode HEIC photos.',
     );
+  }
+
+  if (!heicChunkReady) {
+    onStage?.('preparing');
   }
 
   const buffer = await file.arrayBuffer();
@@ -279,7 +293,23 @@ async function decodeHeicInWorker(
 
     const handleMessage = (event: MessageEvent<HeicWorkerResponse>) => {
       const data = event.data;
-      if (!data || data.type === 'heic-preloaded' || data.id !== requestId) {
+      if (!data) {
+        return;
+      }
+      if (data.type === 'heic-preloaded') {
+        heicChunkReady = true;
+        return;
+      }
+      if (data.id !== requestId) {
+        return;
+      }
+      if (data.type === 'heic-stage') {
+        if (data.stage === 'decoding') {
+          heicChunkReady = true;
+        }
+        if (!settled) {
+          onStage?.(data.stage);
+        }
         return;
       }
       if (settled) {
@@ -292,6 +322,7 @@ async function decodeHeicInWorker(
       cleanup();
 
       if (data.type === 'heic-decoded') {
+        heicChunkReady = true;
         resolve({
           bitmap: data.bitmap,
           width: data.width,
@@ -351,7 +382,7 @@ export async function decodeHeic(
   file: Blob,
   options: DecodeHeicOptions = {},
 ): Promise<DecodedImage> {
-  const { signal, spawnWorker, timeoutMs } = options;
+  const { signal, spawnWorker, timeoutMs, onStage } = options;
   if (signal?.aborted) {
     throw new DecodeAbortedError();
   }
@@ -371,7 +402,7 @@ export async function decodeHeic(
     return nativeResult;
   }
 
-  return decodeHeicInWorker(file, signal, spawnWorker, timeoutMs);
+  return decodeHeicInWorker(file, signal, spawnWorker, timeoutMs, onStage);
 }
 
 export { SAFE_CANVAS_MAX_PIXELS };

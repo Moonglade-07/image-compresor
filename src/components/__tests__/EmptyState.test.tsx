@@ -292,4 +292,109 @@ describe('EmptyState', () => {
     expect(decodeSpy).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain('Save the image to your device first');
   });
+
+  it('announces "Preparing HEIC support" and switches to "Decoding <file>" when stages update', async () => {
+    let emitStage: ((stage: 'preparing' | 'decoding') => void) | undefined;
+    let resolveDecode!: (value: decodeModule.DecodedImage) => void;
+
+    vi.spyOn(decodeModule, 'decodeImage').mockImplementation((_file, opts) => {
+      emitStage = opts?.onStage;
+      emitStage?.('preparing');
+      return new Promise((resolve) => {
+        resolveDecode = resolve;
+      });
+    });
+
+    await act(async () => {
+      root.render(<EmptyState />);
+    });
+
+    const dropzone = container.querySelector('.dropzone')!;
+    const heicFile = new File(['dummy'], 'sideways-10mb.heic');
+
+    await act(async () => {
+      const dropEvent = new Event('drop', {
+        bubbles: true,
+        cancelable: true,
+      }) as DragEvent;
+      Object.defineProperty(dropEvent, 'dataTransfer', {
+        value: { files: [heicFile], items: [] },
+      });
+      dropzone.dispatchEvent(dropEvent);
+    });
+
+    const liveRegion = container.querySelector('[aria-live="polite"]')!;
+    expect(liveRegion.textContent).toContain('Preparing HEIC support…');
+    expect(
+      liveRegion.querySelector('[role="progressbar"]')?.getAttribute('aria-label'),
+    ).toBe('Preparing HEIC support');
+
+    await act(async () => {
+      emitStage?.('decoding');
+    });
+
+    expect(liveRegion.textContent).toContain('Decoding sideways-10mb.heic…');
+    expect(
+      liveRegion.querySelector('[role="progressbar"]')?.getAttribute('aria-label'),
+    ).toBe('Decoding sideways-10mb.heic');
+
+    await act(async () => {
+      resolveDecode({
+        bitmap: { width: 300, height: 400, close: vi.fn() } as unknown as ImageBitmap,
+        width: 300,
+        height: 400,
+        wasDownscaled: false,
+        originalSize: { width: 300, height: 400 },
+      });
+    });
+
+    expect(liveRegion.textContent).toContain('300 × 400');
+  });
+
+  it('loads /sample.jpg only on clicking "Try with a sample photo" and decodes it', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/jpeg' },
+        }),
+      );
+
+    const decodeSpy = vi
+      .spyOn(decodeModule, 'decodeImage')
+      .mockResolvedValue({
+        bitmap: { width: 1800, height: 1200, close: vi.fn() } as unknown as ImageBitmap,
+        width: 1800,
+        height: 1200,
+        wasDownscaled: false,
+        originalSize: { width: 1800, height: 1200 },
+      });
+
+    await act(async () => {
+      root.render(<EmptyState />);
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const sampleBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Try with a sample photo',
+    ) as HTMLButtonElement | undefined;
+    expect(sampleBtn).toBeDefined();
+    expect(sampleBtn?.type).toBe('button');
+
+    await act(async () => {
+      sampleBtn!.click();
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith('/sample.jpg');
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    const passedFile = decodeSpy.mock.calls[0][0];
+    expect(passedFile).toBeInstanceOf(File);
+    expect((passedFile as File).name).toBe('sample.jpg');
+    expect(passedFile.type).toBe('image/jpeg');
+    expect(container.querySelector('[aria-live="polite"]')?.textContent).toContain(
+      '1800 × 1200',
+    );
+  });
 });

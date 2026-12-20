@@ -387,6 +387,9 @@ export function CropEditor({
 
     if (encodedKey === currentParamsKey && !forceImmediateRef.current) {
       wasInteractingRef.current = false;
+      jobSeqRef.current += 1;
+      session.cancelActiveJob();
+      setIsEncoding(false);
       return;
     }
 
@@ -928,7 +931,13 @@ export function CropEditor({
               <div className="crop-editor__banner crop-editor__banner--decoding">
                 <div className="crop-editor__banner-row">
                   <span className="crop-editor__banner-text">
-                    Decoding <strong>{replaceFeedback.fileName}</strong>…
+                    {replaceFeedback.stage === 'preparing' ? (
+                      'Preparing HEIC support…'
+                    ) : (
+                      <>
+                        Decoding <strong>{replaceFeedback.fileName}</strong>…
+                      </>
+                    )}
                   </span>
                   {onCancelReplace && (
                     <button
@@ -943,8 +952,16 @@ export function CropEditor({
                 <div
                   className="crop-editor__progress"
                   role="progressbar"
-                  aria-label={`Decoding ${replaceFeedback.fileName}`}
-                  aria-valuetext="Decoding replacement photo"
+                  aria-label={
+                    replaceFeedback.stage === 'preparing'
+                      ? 'Preparing HEIC support'
+                      : `Decoding ${replaceFeedback.fileName}`
+                  }
+                  aria-valuetext={
+                    replaceFeedback.stage === 'preparing'
+                      ? 'Preparing HEIC support'
+                      : 'Decoding replacement photo'
+                  }
                 >
                   <div className="crop-editor__progress-bar" />
                 </div>

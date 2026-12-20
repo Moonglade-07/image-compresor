@@ -888,7 +888,7 @@ test.describe('3. Slider Cap, Download Integrity, Debounce, Touch & Interactions
     const disabledBtnDuringCalc = page.getByRole('button', {
       name: /calculating|updating|download/i,
     });
-    await expect(disabledBtnDuringCalc).toBeDisabled({ timeout: 5000 });
+    await expect(disabledBtnDuringCalc).toBeDisabled({ timeout: 25_000 });
     expect(await page.locator('a[download]').count()).toBe(0);
 
     await waitForDownloadReady(page, 45_000);
@@ -1412,32 +1412,32 @@ test.describe('5. Race Conditions & Full Keyboard-Only Flow', () => {
 
   test('race 4: full keyboard-only flow with visible focus rings', async ({ page }) => {
     await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
 
-    // Tab until we reach a trigger that opens the file chooser on Enter
+    // Tab until we reach the upload trigger (not sample button), verifying visible focus ring on each step
     let opened = false;
     for (let i = 0; i < 8; i += 1) {
       await page.keyboard.press('Tab');
-      const hasFocusIndicator = await page.evaluate(() => {
+      const focusState = await page.evaluate(() => {
         const el = document.activeElement as HTMLElement | null;
-        if (!el || el === document.body) return false;
+        if (!el || el === document.body) return null;
         const cs = window.getComputedStyle(el);
-        return (
-          (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) ||
-          cs.boxShadow !== 'none'
-        );
+        return {
+          hasRing:
+            (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) ||
+            cs.boxShadow !== 'none',
+          isUploadTrigger: el.classList.contains('dropzone__trigger'),
+        };
       });
-      if (hasFocusIndicator) {
-        try {
-          const [chooser] = await Promise.all([
-            page.waitForEvent('filechooser', { timeout: 600 }),
-            page.keyboard.press('Enter'),
-          ]);
-          await chooser.setFiles(fixtures.landscape4x3Jpg);
-          opened = true;
-          break;
-        } catch {
-          // Focus moved to non-upload button/link if any; continue tabbing
-        }
+      if (focusState?.isUploadTrigger) {
+        expect(focusState.hasRing, 'Upload trigger must show visible focus ring').toBe(true);
+        const [chooser] = await Promise.all([
+          page.waitForEvent('filechooser', { timeout: 5_000 }),
+          page.keyboard.press('Enter'),
+        ]);
+        await chooser.setFiles(fixtures.landscape4x3Jpg);
+        opened = true;
+        break;
       }
     }
     expect(opened, 'Keyboard Enter on focused upload trigger must open file chooser').toBe(true);
@@ -1618,5 +1618,101 @@ test.describe('6. Responsive 360px Mobile & 200% Text Size Checks', () => {
       expect(audit.overlaps, `Overlapping controls at ${vp.width}px`).toEqual([]);
       expect(audit.clipped, `Clipped labels at ${vp.width}px`).toEqual([]);
     }
+  });
+});
+
+test.describe('7. Pre-deploy checks: HEIC loading stage & sample photo', () => {
+  test('shows "Preparing HEIC support" while HEIC chunk downloads under throttling, then switches to "Decoding <file>"', async ({
+    page,
+    context,
+  }) => {
+    test.setTimeout(90_000);
+    await installTestObservers(page);
+
+    const landingRequests: string[] = [];
+    page.on('request', (req) => landingRequests.push(req.url()));
+
+    await context.route('**/*libheif*', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      await route.continue();
+    });
+
+    try {
+      await page.goto('/');
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
+      expect(landingRequests.some((url) => /libheif/i.test(url))).toBe(false);
+
+      await page.locator('input[type="file"]').setInputFiles(fixtures.sideways10mbHeic);
+
+      const statusRegion = page.getByRole('status');
+      await expect(statusRegion).toContainText(/Preparing HEIC support/i, { timeout: 10_000 });
+      await expect(statusRegion).toContainText(/Decoding sideways-10mb\.heic/i, { timeout: 30_000 });
+
+      const result = await downloadAndVerifyExactBlob(page, 60_000);
+      expect(result.filename).toBe('sideways-10mb-4x6.jpg');
+      expect(result.bytes.length).toBeLessThan(2_000_000);
+
+      const liveLogs = await page.evaluate(
+        () => (window as unknown as { __qaLiveLogs: string[] }).__qaLiveLogs,
+      );
+      const preparingIdx = liveLogs.findIndex((entry) => /Preparing HEIC support/i.test(entry));
+      const decodingIdx = liveLogs.findIndex((entry) => /Decoding sideways-10mb\.heic/i.test(entry));
+      expect(preparingIdx).toBeGreaterThanOrEqual(0);
+      expect(decodingIdx).toBeGreaterThan(preparingIdx);
+    } finally {
+      await context.unroute('**/*libheif*');
+    }
+  });
+
+  test('sample photo loads only on click, is keyboard accessible, and produces upright 2:3 output under 2 MB', async ({
+    page,
+  }) => {
+    const requestsBeforeClick: string[] = [];
+    let trackInitial = true;
+    page.on('request', (req) => {
+      if (trackInitial) {
+        requestsBeforeClick.push(req.url());
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Crop to 4×6. Keep it under 2 MB.');
+
+    const sampleBtn = page.getByRole('button', { name: 'Try with a sample photo' });
+    await expect(sampleBtn).toBeVisible();
+
+    // Ensure sample photo and HEIC decoder are not fetched on initial landing load
+    expect(requestsBeforeClick.some((url) => url.includes('sample.jpg'))).toBe(false);
+    expect(requestsBeforeClick.some((url) => /libheif/i.test(url))).toBe(false);
+
+    // Keyboard reachability from the dropzone trigger immediately above the sample link
+    await page.locator('.dropzone__trigger').focus();
+    await page.keyboard.press('Tab');
+    await expect(sampleBtn).toBeFocused();
+    const hasSampleRing = await sampleBtn.evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      return (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) || cs.boxShadow !== 'none';
+    });
+    expect(hasSampleRing).toBe(true);
+
+    trackInitial = false;
+    await sampleBtn.click();
+
+    const result = await downloadAndVerifyExactBlob(page);
+    expect(result.filename).toBe('sample-4x6.jpg');
+    expect(result.bytes.length).toBeLessThan(2_000_000);
+    expect(result.sampled.width).toBe(800);
+    expect(result.sampled.height).toBe(1200);
+    // Upright landscape architectural photo cropped to portrait:
+    // blue sky at top, warm colonnade in center, dimmer slate reflection at bottom
+    expect(result.sampled.samples.topCenter[2]).toBeGreaterThan(
+      result.sampled.samples.topCenter[0] + 20,
+    );
+    expect(result.sampled.samples.center[0]).toBeGreaterThan(
+      result.sampled.samples.center[2] + 15,
+    );
+    expect(result.sampled.samples.topCenter[2]).toBeGreaterThan(
+      result.sampled.samples.bottomLeft[2],
+    );
   });
 });

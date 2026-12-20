@@ -36,10 +36,17 @@ export interface HeicPreloadedResponse {
   type: 'heic-preloaded';
 }
 
+export interface HeicStageResponse {
+  type: 'heic-stage';
+  id: string;
+  stage: 'preparing' | 'decoding';
+}
+
 export type HeicWorkerResponse =
   | HeicDecodeSuccessResponse
   | HeicDecodeErrorResponse
-  | HeicPreloadedResponse;
+  | HeicPreloadedResponse
+  | HeicStageResponse;
 
 export interface EncodeSetSourceRequest {
   type: 'set-source';

@@ -3,11 +3,13 @@ import {
   DecodeAbortedError,
   DecodeError,
   decodeImage,
+  detectImageFormatFromBytes,
   type DecodedImage,
 } from './decode';
+import { isHeicChunkReady } from './heic';
 
 export type DecodeFeedback =
-  | { kind: 'decoding'; fileName: string }
+  | { kind: 'decoding'; fileName: string; stage?: 'preparing' | 'decoding' }
   | { kind: 'decoded'; fileName: string; decoded: DecodedImage }
   | { kind: 'error'; message: string; file: File }
   | null;
@@ -55,11 +57,39 @@ export function useImageDecoder(
       abortControllerRef.current = controller;
 
       const requestId = ++requestIdRef.current;
+      const fileName = file.name || 'photo';
       releaseActiveBitmap();
-      setFeedback({ kind: 'decoding', fileName: file.name || 'photo' });
+
+      let initialStage: 'preparing' | 'decoding' = 'decoding';
+      if (
+        !isHeicChunkReady() &&
+        file.size >= 12 &&
+        typeof file.slice === 'function'
+      ) {
+        try {
+          const head = new Uint8Array(await file.slice(0, 256).arrayBuffer());
+          if (controller.signal.aborted || requestId !== requestIdRef.current) {
+            return;
+          }
+          if (detectImageFormatFromBytes(head) === 'heic') {
+            initialStage = 'preparing';
+          }
+        } catch {
+          // Let decodeImage surface read failures.
+        }
+      }
+
+      setFeedback({ kind: 'decoding', fileName, stage: initialStage });
 
       try {
-        const decoded = await decodeImage(file, { signal: controller.signal });
+        const decoded = await decodeImage(file, {
+          signal: controller.signal,
+          onStage: (stage) => {
+            if (!controller.signal.aborted && requestId === requestIdRef.current) {
+              setFeedback({ kind: 'decoding', fileName, stage });
+            }
+          },
+        });
         if (controller.signal.aborted || requestId !== requestIdRef.current) {
           decoded.bitmap.close?.();
           return;
